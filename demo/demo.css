@@ -1,0 +1,39 @@
+/* The demo website's additions to the portal's styles, in the same tokens and both themes. */
+
+.demo-banner {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 0 1rem;
+}
+
+.demo-banner p,
+.demo-sample {
+  margin: 0;
+  padding: 0.6rem 0.85rem;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 0.88rem;
+}
+
+.demo-banner a {
+  color: var(--accent);
+}
+
+.demo-sample {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1rem;
+  margin-top: 1rem;
+}
+
+.demo-sample p {
+  flex: 1 1 14rem;
+  margin: 0;
+}
+
+.demo-sample button {
+  flex: 0 0 auto;
+}

@@ -1,16 +1,15 @@
 #!/usr/bin/env node
 /**
- * Keeps the README in sync with the repository and renders the GitHub Pages
- * site from it. Run with `npm run docs:build` (CI does this automatically).
+ * Keeps the README in sync with the repository. Run with `npm run docs:build`
+ * (CI does this automatically). GitHub Pages publishes the live demo built by
+ * `npm run demo:build`, not the README.
  *
  * - Injects the Playwright screenshot gallery into the README.
  * - Injects the latest coverage summary into the README.
- * - Renders docs/index.html, which is published to GitHub Pages.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { marked } from 'marked';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const readmeFile = path.join(root, 'README.md');
@@ -90,27 +89,6 @@ function coverageSection() {
   return `| Metric | Coverage |\n| --- | --- |\n${rows}`;
 }
 
-function renderSite(markdown) {
-  const html = marked.parse(markdown.replace(/docs\/screenshots\//g, 'screenshots/'), {
-    async: false,
-  });
-  return `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>baby-model &middot; a model that only knows your data</title>
-    <link rel="stylesheet" href="site.css" />
-  </head>
-  <body>
-    <main class="prose">
-${html}
-    </main>
-  </body>
-</html>
-`;
-}
-
 const readme = fs.readFileSync(readmeFile, 'utf8');
 const updated = replaceSection(
   replaceSection(readme, 'screenshots', screenshotSection()),
@@ -118,5 +96,4 @@ const updated = replaceSection(
   coverageSection(),
 );
 fs.writeFileSync(readmeFile, updated);
-fs.writeFileSync(path.join(root, 'docs', 'index.html'), renderSite(updated));
-process.stdout.write('README and docs/index.html updated\n');
+process.stdout.write('README updated\n');
