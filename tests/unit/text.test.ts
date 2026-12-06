@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import {
   REDACTED,
@@ -74,6 +75,29 @@ describe('text', () => {
       '240.50',
       '2024-05-01',
     ]);
+  });
+
+  it('trims punctuation without backtracking on long tokens', () => {
+    const token = `alpha${'+'.repeat(10_000)}x`;
+    expect(tokenize(token)).toEqual([token]);
+    expect(tokenize('..+balance+-.')).toEqual(['balance']);
+  });
+
+  it('tokenises adversarial punctuation within a deadline', () => {
+    const textModule = new URL('../../server/src/lib/text.ts', import.meta.url).href;
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        `const { tokenize } = await import(${JSON.stringify(textModule)}); tokenize('alpha' + '+'.repeat(100_000) + 'x');`,
+      ],
+      { timeout: 5_000 },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
   });
 
   it('splits sentences on punctuation and newlines', () => {
