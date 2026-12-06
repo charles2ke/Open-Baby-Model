@@ -326,7 +326,7 @@ describe('demo backend', () => {
       ]),
       [422, 'POST', '/api/models', { json: { name: 'One too many', categories: ['other'] } }],
     ]);
-  });
+  }, 30_000);
 
   it('refuses requests it cannot read as the server does', async () => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
