@@ -40,7 +40,7 @@ const MAX_FIELD_BYTES = 1024 * 1024;
 /** PBKDF2-SHA-256 iterations for new passwords, as OWASP recommends. */
 export const ITERATIONS = 600_000;
 
-const STORAGE_KEY = 'baby-model-demo';
+export const STORAGE_KEY = 'baby-model-demo';
 
 /** The sample vault's account. Its password is public, like everything in it. */
 export const SAMPLE_EMAIL = 'sample@example.com';

@@ -3,11 +3,14 @@
  * answers every `/api` request the portal makes from the demo backend in this
  * tab, so the portal runs unchanged and nothing it is given leaves the browser.
  */
-import { createDemoBackend, memoryStorage, SAMPLE_EMAIL, SAMPLE_PASSWORD, type DemoStorage } from './backend.js';
+import { createDemoBackend, memoryStorage, SAMPLE_EMAIL, SAMPLE_PASSWORD, STORAGE_KEY, type DemoStorage } from './backend.js';
 
 /** The tab's session storage, or memory when the browser does not allow it. */
 function tabStorage(): DemoStorage {
   try {
+    if (sessionStorage.getItem(STORAGE_KEY) !== null) {
+      return sessionStorage;
+    }
     sessionStorage.setItem('baby-model-demo-probe', '');
     sessionStorage.removeItem('baby-model-demo-probe');
     return sessionStorage;
