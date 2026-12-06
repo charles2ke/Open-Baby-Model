@@ -414,6 +414,47 @@ describe('demo backend', () => {
     expect((await demo.send('GET', '/api/documents')).body.documents).toHaveLength(3);
   });
 
+  it('reserves the sample email and keeps its password usable after sign-out and reload', async () => {
+    const storage = memoryStorage();
+    const demo = demoClient(storage);
+    expect(await demo.send('POST', '/api/auth/register', { json: { email: 'SAMPLE@example.com', password: NEW_PASSWORD } })).toEqual({
+      status: 409,
+      body: { error: 'This email is reserved for the sample vault' },
+    });
+    await demo.backend.ensureSample();
+    expect((await demo.send('POST', '/api/auth/login', { json: { email: SAMPLE_EMAIL, password: SAMPLE_PASSWORD } })).status).toBe(200);
+    await demo.send('POST', '/api/documents', { json: { title: 'Kept', category: 'other', content: 'Keep this document.' } });
+    expect(await demo.send('POST', '/api/account/password', { json: { currentPassword: SAMPLE_PASSWORD, newPassword: NEW_PASSWORD } })).toEqual({
+      status: 403,
+      body: { error: 'The sample vault password cannot be changed' },
+    });
+    expect((await demo.send('POST', '/api/auth/logout')).status).toBe(200);
+    const reloaded = demoClient(storage);
+    await reloaded.backend.ensureSample();
+    expect((await reloaded.send('POST', '/api/auth/login', { json: { email: SAMPLE_EMAIL, password: SAMPLE_PASSWORD } })).status).toBe(200);
+    expect((await reloaded.send('GET', '/api/documents')).body.documents).toEqual(expect.arrayContaining([expect.objectContaining({ title: 'Kept' })]));
+  });
+
+  it('preserves a conflicting older account and allows recovery through export and deletion', async () => {
+    const storage = memoryStorage();
+    const original = demoClient(storage);
+    await original.send('POST', '/api/auth/register', registration);
+    await original.send('POST', '/api/documents', { json: { title: 'Personal', category: 'other', content: 'Personal document.' } });
+    await original.send('POST', '/api/account/password', { json: { currentPassword: PASSWORD, newPassword: NEW_PASSWORD } });
+    const saved = JSON.parse(storage.getItem('baby-model-demo')!);
+    saved.accounts[0].email = SAMPLE_EMAIL;
+    storage.setItem('baby-model-demo', JSON.stringify(saved));
+    const before = storage.getItem('baby-model-demo');
+    const demo = demoClient(storage);
+    await expect(demo.backend.ensureSample()).rejects.toThrow('Sign in with its password, export any documents you want to keep, and delete the account');
+    expect(storage.getItem('baby-model-demo')).toBe(before);
+    expect((await demo.send('POST', '/api/auth/login', { json: { email: SAMPLE_EMAIL, password: NEW_PASSWORD } })).status).toBe(200);
+    expect((await demo.send('GET', '/api/account/export')).body.documents).toEqual(expect.arrayContaining([expect.objectContaining({ title: 'Personal' })]));
+    expect((await demo.send('DELETE', '/api/account')).status).toBe(200);
+    await demo.backend.ensureSample();
+    expect((await demo.send('POST', '/api/auth/login', { json: { email: SAMPLE_EMAIL, password: SAMPLE_PASSWORD } })).status).toBe(200);
+  });
+
   it('opens a sample vault that answers from its documents and its trained model', async () => {
     const demo = demoClient();
     await demo.backend.ensureSample();

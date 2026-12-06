@@ -687,6 +687,11 @@ documents and a trained model. Amazon Ergo and rate limits are not part of the
 demo. `tests/unit/demo-backend.test.ts` checks that the demo answers requests as
 the server does.
 
+The sample email `sample@example.com` is reserved and its public password cannot
+be changed. If an older account already uses that email with another password,
+sign in to it, export any documents you want to keep, and delete the account
+before opening the sample vault.
+
 `npm run docs:build` refreshes the screenshot gallery and coverage table in this
 README.
 

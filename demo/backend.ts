@@ -586,6 +586,9 @@ export function createDemoBackend({
       throw new Refusal(400, 'Email and a password of at least 12 characters are required');
     }
     const email = normaliseEmail(parsed.data.email);
+    if (email === SAMPLE_EMAIL) {
+      throw new Refusal(409, 'This email is reserved for the sample vault');
+    }
     const existing = findAccount(email);
     if (existing) {
       // As on the server: as much work as a sign-up, and as vague about who has a vault here.
@@ -788,6 +791,9 @@ export function createDemoBackend({
     if (!unlocked) {
       throw new Refusal(403, 'Your current password is incorrect');
     }
+    if (visitor.account.email === SAMPLE_EMAIL) {
+      throw new Refusal(403, 'The sample vault password cannot be changed');
+    }
     if (newPassword.normalize('NFKC') === currentPassword.normalize('NFKC')) {
       throw new Refusal(400, 'The new password must be different from the current one');
     }
@@ -927,7 +933,11 @@ export function createDemoBackend({
     handle: (path, init = {}) => enqueue(() => respond(path, init)),
     ensureSample: () =>
       enqueue(async () => {
-        if (findAccount(SAMPLE_EMAIL)) {
+        const existing = findAccount(SAMPLE_EMAIL);
+        if (existing) {
+          if (!await unlock(existing, SAMPLE_PASSWORD)) {
+            throw new Error('The sample email belongs to an existing account. Sign in with its password, export any documents you want to keep, and delete the account before opening the sample vault.');
+          }
           return;
         }
         const vault = emptyVault();
