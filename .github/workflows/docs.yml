@@ -32,8 +32,10 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Refresh portal screenshots
         run: npm run test:e2e
-      - name: Update README and build the docs site
+      - name: Update README
         run: npm run docs:build
+      - name: Build the demo website
+        run: npm run demo:build
       - name: Upload refreshed README and screenshots
         uses: actions/upload-artifact@v4
         with:
@@ -45,7 +47,7 @@ jobs:
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: docs
+          path: site
 
   deploy:
     needs: build

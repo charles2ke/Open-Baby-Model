@@ -5,7 +5,7 @@ A model that only knows **your** data.
 [![CI](https://github.com/charles2ke/baby-model/actions/workflows/ci.yml/badge.svg)](https://github.com/charles2ke/baby-model/actions/workflows/ci.yml)
 [![Docs](https://github.com/charles2ke/baby-model/actions/workflows/docs.yml/badge.svg)](https://github.com/charles2ke/baby-model/actions/workflows/docs.yml)
 
-**Website: <https://charles2ke.github.io/baby-model/>**
+**Live demo: <https://charles2ke.github.io/Open-Baby-Model/>**
 
 `baby-model` is a self-hosted portal that learns from the documents you give it —
 health records, finance statements, professional paperwork, education certificates
@@ -37,7 +37,7 @@ documents that best match it, and must cite them.
 - [Configuration](#configuration)
 - [Testing](#testing)
 - [Troubleshooting](#troubleshooting)
-- [Documentation site](#documentation-site)
+- [Demo website](#demo-website)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -674,11 +674,26 @@ stand-in for Ergo on ports `E2E_PORT` (4173 by default) to `E2E_PORT + 2`; set
 | An answer written by Ergo includes its reasoning | A self-hosted server returned the reasoning inside the answer. Start it with its reasoning parser enabled |
 | `npm run test:e2e` cannot start a browser | Run `npx playwright install --with-deps chromium` once |
 
-## Documentation site
+## Demo website
+
+CI publishes a live demo of the portal to GitHub Pages at
+<https://charles2ke.github.io/Open-Baby-Model/>. It runs entirely in the
+browser: `npm run demo:build` bundles the portal in `web/` with `demo/` into
+`site/`, and `demo/` answers the portal's `/api` requests in the page with the
+server's own document, search and model code. Accounts and documents stay
+encrypted in the tab's session storage, nothing is sent anywhere, and reloading
+the page signs out. **Open the sample vault** signs in to an account with sample
+documents and a trained model. Amazon Ergo and rate limits are not part of the
+demo. `tests/unit/demo-backend.test.ts` checks that the demo answers requests as
+the server does.
+
+The sample email `sample@example.com` is reserved and its public password cannot
+be changed. If an older account already uses that email with another password,
+sign in to it, export any documents you want to keep, and delete the account
+before opening the sample vault.
 
 `npm run docs:build` refreshes the screenshot gallery and coverage table in this
-README and regenerates `docs/index.html`, which CI publishes to GitHub Pages at
-<https://charles2ke.github.io/baby-model/>.
+README.
 
 ## Contributing
 
@@ -689,7 +704,8 @@ README and regenerates `docs/index.html`, which CI publishes to GitHub Pages at
 | `npm run build` / `npm start` | Compile to `dist/` and run the compiled server |
 | `npm test` / `npm run test:coverage` | Vitest unit and API tests |
 | `npm run test:e2e` | Playwright end-to-end tests and screenshots |
-| `npm run docs:build` | Refresh the generated README sections and `docs/index.html` |
+| `npm run docs:build` | Refresh the generated README sections |
+| `npm run demo:build` | Build the live demo website into `site/` |
 
 Before opening a pull request, run `npm run typecheck`, `npm run test:coverage`
 and `npm run test:e2e`; CI runs the same steps. The screenshot gallery and the
