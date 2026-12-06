@@ -76,6 +76,12 @@ describe('text', () => {
     ]);
   });
 
+  it('trims punctuation without backtracking on long tokens', () => {
+    const token = `alpha${'+'.repeat(10_000)}x`;
+    expect(tokenize(token)).toEqual([token]);
+    expect(tokenize('..+balance+-.')).toEqual(['balance']);
+  });
+
   it('splits sentences on punctuation and newlines', () => {
     expect(splitSentences('One. Two!\nThree?  ')).toEqual(['One.', 'Two!', 'Three?']);
   });

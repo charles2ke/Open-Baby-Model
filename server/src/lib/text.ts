@@ -11,7 +11,7 @@ export function tokenize(text: string): string[] {
     .toLowerCase()
     .normalize('NFKC')
     .split(/[^a-z0-9%$.@+-]+/)
-    .map((token) => token.replace(/^[.+-]+|[.+-]+$/g, ''))
+    .map((token) => token.replace(/^[.+-]+|(?<![.+-])[.+-]+$/g, ''))
     .filter((token) => token.length > 1 && !STOP_WORDS.has(token));
 }
 
