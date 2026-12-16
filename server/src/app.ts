@@ -2,8 +2,10 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import multer from 'multer';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inspect } from 'node:util';
 import { z } from 'zod';
 
 import { loadConfig, type AppConfig } from './lib/config.js';
@@ -26,7 +28,27 @@ export const SESSION_COOKIE = 'bm_session';
 export const ROBOTS_TAG =
   'noindex, nofollow, noarchive, nosnippet, noimageindex, notranslate, noai, noimageai';
 
-const webRoot = path.resolve(fileURLToPath(new URL('../../web', import.meta.url)));
+/**
+ * Finds the `web` directory holding the portal by walking up from `startDir`,
+ * so that it is served both from `server/src` under `tsx` and from the
+ * compiled `dist` directory under `npm start`.
+ */
+export function findWebRoot(startDir: string): string {
+  let dir = path.resolve(startDir);
+  for (;;) {
+    const candidate = path.join(dir, 'web');
+    if (fs.existsSync(path.join(candidate, 'index.html'))) {
+      return candidate;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      throw new Error(`Could not find the web portal (web/index.html) above ${startDir}`);
+    }
+    dir = parent;
+  }
+}
+
+const webRoot = findWebRoot(path.dirname(fileURLToPath(import.meta.url)));
 
 const credentialsSchema = z.object({
   email: z.string().email().max(320),
@@ -222,7 +244,15 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
     next();
   }
 
+  // Also checks the database, so that a load balancer or orchestrator stops
+  // routing to an instance that can no longer read or write it.
   app.get('/api/health', (_req, res) => {
+    try {
+      db.prepare('SELECT 1').get();
+    } catch {
+      res.status(503).json({ status: 'unavailable' });
+      return;
+    }
     res.json({ status: 'ok' });
   });
 
@@ -617,8 +647,20 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
       res.status(422).json({ error: error.message });
       return;
     }
-    const status = error instanceof multer.MulterError ? 413 : 400;
-    res.status(status).json({ error: status === 413 ? 'Upload too large' : 'Request could not be processed' });
+    if (error instanceof multer.MulterError) {
+      res.status(413).json({ error: 'Upload too large' });
+      return;
+    }
+    // Errors raised while reading the request, such as malformed or oversized
+    // JSON, carry a 4xx status. Anything else is a fault in this server: it
+    // is logged here, and its details are never sent to the client.
+    const status = (error as { status?: unknown }).status;
+    if (typeof status === 'number' && status >= 400 && status < 500) {
+      res.status(400).json({ error: 'Request could not be processed' });
+      return;
+    }
+    process.stderr.write(`Unexpected error: ${inspect(error)}\n`);
+    res.status(500).json({ error: 'Something went wrong' });
   });
 
   return app as express.Express & { locals: { store: Store; db: Db } };

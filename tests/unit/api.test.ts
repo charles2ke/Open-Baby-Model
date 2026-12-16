@@ -4,7 +4,7 @@ import path from 'node:path';
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Express } from 'express';
-import { createApp, ROBOTS_TAG, SESSION_COOKIE, parseCookies } from '../../server/src/app.js';
+import { createApp, findWebRoot, ROBOTS_TAG, SESSION_COOKIE, parseCookies } from '../../server/src/app.js';
 import { openDatabase } from '../../server/src/lib/db.js';
 import { MAX_MODELS } from '../../server/src/lib/store.js';
 import { generateDataKey } from '../../server/src/lib/crypto.js';
@@ -87,6 +87,42 @@ describe('api', () => {
     const page = await request(app).get('/').expect(200);
     expect(page.text).toContain('baby-model');
     await request(app).get('/api/unknown').expect(404);
+  });
+
+  it('finds the web portal from the source and the compiled directories', () => {
+    const web = path.resolve('web');
+    expect(findWebRoot(path.resolve('server/src'))).toBe(web);
+    expect(findWebRoot(path.resolve('dist'))).toBe(web);
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'baby-model-web-'));
+    try {
+      expect(() => findWebRoot(empty)).toThrow('Could not find the web portal');
+    } finally {
+      fs.rmSync(empty, { recursive: true, force: true });
+    }
+  });
+
+  it('reports itself unavailable when the database cannot be read', async () => {
+    const db = openDatabase(':memory:');
+    const broken = createApp({ config: testConfig(), db });
+    db.close();
+    await request(broken).get('/api/health').expect(503, { status: 'unavailable' });
+  });
+
+  it('logs unexpected errors and answers 500 without their details', async () => {
+    const db = openDatabase(':memory:');
+    const broken = createApp({ config: testConfig(), db });
+    db.close();
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const response = await request(broken)
+        .post('/api/auth/login')
+        .send({ email: 'user@example.com', password: PASSWORD })
+        .expect(500);
+      expect(response.body).toEqual({ error: 'Something went wrong' });
+      expect(String(stderr.mock.calls[0][0])).toContain('Unexpected error');
+    } finally {
+      stderr.mockRestore();
+    }
   });
 
   it('sets hardened security headers', async () => {
