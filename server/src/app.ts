@@ -248,7 +248,7 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
   // routing to an instance that can no longer read or write it.
   app.get('/api/health', (_req, res) => {
     try {
-      db.prepare('SELECT 1').get();
+      db.prepare('SELECT id FROM users LIMIT 1').get();
     } catch {
       res.status(503).json({ status: 'unavailable' });
       return;

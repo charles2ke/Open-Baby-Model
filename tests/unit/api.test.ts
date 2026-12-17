@@ -108,6 +108,13 @@ describe('api', () => {
     await request(broken).get('/api/health').expect(503, { status: 'unavailable' });
   });
 
+  it('reports itself unavailable when an application table cannot be read', async () => {
+    const db = openDatabase(':memory:');
+    const broken = createApp({ config: testConfig(), db });
+    db.exec('DROP TABLE users');
+    await request(broken).get('/api/health').expect(503, { status: 'unavailable' });
+  });
+
   it('logs unexpected errors and answers 500 without their details', async () => {
     const db = openDatabase(':memory:');
     const broken = createApp({ config: testConfig(), db });
