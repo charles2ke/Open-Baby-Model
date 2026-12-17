@@ -649,8 +649,10 @@ docker run -d --name baby-model -p 127.0.0.1:3000:3000 \
   closes the database and exits.
 - **Errors** — an unexpected error is written to standard error and answered
   with `500 {"error":"Something went wrong"}`, without its details.
-- **Backups** — back up `DATA_DIR` (or `DATABASE_FILE`) and keep `MASTER_KEY`
-  separately: without the key the documents in a backup cannot be decrypted.
+- **Backups** — for file-based backups, stop the server cleanly before copying
+  `DATA_DIR` or `DATABASE_FILE` so SQLite can checkpoint its WAL. For live
+  backups, use SQLite's online backup API. Keep `MASTER_KEY` separately:
+  without the key the documents in a backup cannot be decrypted.
   Run a single instance per database; SQLite is not shared between servers.
 
 ## Testing
