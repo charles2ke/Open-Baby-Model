@@ -1,0 +1,14 @@
+.git
+.github
+node_modules
+dist
+data
+coverage
+test-results
+playwright-report
+.e2e-data
+site
+docs
+demo
+tests
+*.log

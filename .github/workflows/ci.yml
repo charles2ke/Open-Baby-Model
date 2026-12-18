@@ -23,6 +23,18 @@ jobs:
         run: npm run typecheck
       - name: Unit tests with 100% coverage thresholds
         run: npm run test:coverage
+      - name: Production build smoke test
+        env:
+          NODE_ENV: production
+          PORT: 3999
+          DATA_DIR: ${{ runner.temp }}/baby-model-data
+        run: |
+          npm run build
+          MASTER_KEY=$(openssl rand -hex 32) node dist/index.js &
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3999/api/health
+          curl -fsS http://127.0.0.1:3999/ | grep -q '<title>'
+          kill -TERM %1
+          wait %1
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
       - name: End-to-end tests and screenshots
@@ -48,3 +60,17 @@ jobs:
           name: coverage
           path: coverage/
           retention-days: 7
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t baby-model .
+      - name: Smoke test image
+        run: |
+          docker run -d --name baby-model -p 3000:3000 -e MASTER_KEY=$(openssl rand -hex 32) baby-model
+          curl --retry 10 --retry-connrefused --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:3000/api/health
+          curl -fsS http://127.0.0.1:3000/ | grep -q '<title>'
+          docker stop baby-model
+          test "$(docker inspect -f '{{.State.ExitCode}}' baby-model)" = 0

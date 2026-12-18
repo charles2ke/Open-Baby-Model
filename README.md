@@ -35,6 +35,7 @@ documents that best match it, and must cite them.
 - [Amazon Ergo (optional)](#amazon-ergo-optional)
 - [Real-world integrations](#real-world-integrations)
 - [Configuration](#configuration)
+- [Deploying to production](#deploying-to-production)
 - [Testing](#testing)
 - [Troubleshooting](#troubleshooting)
 - [Demo website](#demo-website)
@@ -608,7 +609,9 @@ imported text is chunked, encrypted and cited exactly like a pasted document.
 | `MASTER_KEY` | generated in development | 32-byte hex key wrapping per-user data keys (required in production) |
 | `DATA_DIR` | `./data` | Directory for the database and development key |
 | `DATABASE_FILE` | `$DATA_DIR/baby-model.db` | SQLite database location |
-| `PORT` | `3000` | HTTP port |
+| `PORT` | `3000` | HTTP port, a whole number from 0 to 65535 |
+| `HOST` | every interface | Interface to listen on, such as `127.0.0.1` when only a reverse proxy on this machine should reach it |
+| `TRUST_PROXY` | unset | Set to `1` only behind one trusted reverse proxy, so that rate limits apply to the client address it forwards |
 | `MAX_UPLOAD_BYTES` | `2097152` | Maximum document size |
 | `SESSION_TTL_MS` | `43200000` | Session lifetime |
 | `AUTH_RATE_LIMIT` | `20` | Authentication attempts per 15 minutes |
@@ -620,6 +623,37 @@ imported text is chunked, encrypted and cited exactly like a pasted document.
 | `ERGO_LOCATION` | unset | Where the Ergo server is, such as `our data center`, shown to users next to its host. At most 100 characters on one line |
 | `ERGO_REASONING_EFFORT` | `low` | How hard Ergo reasons before answering: `low`, `medium`, `high`, `xhigh` or `max` |
 | `ERGO_TIMEOUT_MS` | `30000` | How long to wait for Ergo, at most `600000`, before quoting the documents instead. Keep it under any reverse proxy's read timeout |
+
+## Deploying to production
+
+`npm run build && npm start` runs the compiled server from `dist/`, serving the
+portal from `web/`. With `NODE_ENV=production` the server refuses to start
+without `MASTER_KEY` and marks the session cookie `Secure`, so serve it over
+HTTPS, normally behind a reverse proxy that terminates TLS (then set
+`TRUST_PROXY=1`).
+
+A container image is built from the `Dockerfile`; it runs as the unprivileged
+`node` user and keeps the database in the `/data` volume:
+
+```bash
+docker build -t baby-model .
+docker run -d --name baby-model -p 127.0.0.1:3000:3000 \
+  -e MASTER_KEY="$MASTER_KEY" -v baby-model-data:/data baby-model
+```
+
+- **Health checks** — `GET /api/health` answers `200 {"status":"ok"}` while
+  the database can be read and `503 {"status":"unavailable"}` when it cannot.
+  The image's `HEALTHCHECK` uses it.
+- **Shutdown** — on `SIGTERM` or `SIGINT` the server stops accepting
+  connections, lets requests in flight finish for up to 10 seconds, then
+  closes the database and exits.
+- **Errors** — an unexpected error is written to standard error and answered
+  with `500 {"error":"Something went wrong"}`, without its details.
+- **Backups** — for file-based backups, stop the server cleanly before copying
+  `DATA_DIR` or `DATABASE_FILE` so SQLite can checkpoint its WAL. For live
+  backups, use SQLite's online backup API. Keep `MASTER_KEY` separately:
+  without the key the documents in a backup cannot be decrypted.
+  Run a single instance per database; SQLite is not shared between servers.
 
 ## Testing
 

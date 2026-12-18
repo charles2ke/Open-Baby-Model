@@ -149,6 +149,26 @@ function readMasterKey(env: NodeJS.ProcessEnv, dataDir: string, isProduction: bo
   return generated;
 }
 
+/** Where the HTTP server listens. */
+export interface ListenOptions {
+  port: number;
+  /** Interface to bind, such as `127.0.0.1`; every interface when unset. */
+  host?: string;
+}
+
+const DEFAULT_PORT = 3000;
+
+/** Reads `PORT` and `HOST`, refusing a port that is not a whole number from 0 to 65535. */
+export function readListenOptions(env: NodeJS.ProcessEnv = process.env): ListenOptions {
+  const rawPort = env.PORT?.trim();
+  const port = rawPort ? Number(rawPort) : DEFAULT_PORT;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error('PORT must be a whole number from 0 to 65535');
+  }
+  const host = env.HOST?.trim();
+  return { port, ...(host ? { host } : {}) };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const isProduction = env.NODE_ENV === 'production';
   // Read first, so a mistake in the Ergo settings stops the server before it touches the disk.

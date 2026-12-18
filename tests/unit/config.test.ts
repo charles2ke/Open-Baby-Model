@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DEFAULT_ERGO_MODEL, MASTER_KEY_BYTES, loadConfig } from '../../server/src/lib/config.js';
+import { DEFAULT_ERGO_MODEL, MASTER_KEY_BYTES, loadConfig, readListenOptions } from '../../server/src/lib/config.js';
 
 const tempDirs: string[] = [];
 
@@ -195,6 +195,22 @@ describe('config', () => {
         expect(() => loadConfig({ DATA_DIR: dataDir, MASTER_KEY: KEY, ...env })).toThrow(message);
         expect(fs.existsSync(dataDir)).toBe(false);
       }
+    });
+  });
+
+  describe('listen options', () => {
+    it('defaults to port 3000 on every interface', () => {
+      expect(readListenOptions({})).toEqual({ port: 3000 });
+      expect(readListenOptions({ PORT: ' ', HOST: ' ' })).toEqual({ port: 3000 });
+    });
+
+    it('reads the port and the interface to bind', () => {
+      expect(readListenOptions({ PORT: '8080', HOST: '127.0.0.1' })).toEqual({ port: 8080, host: '127.0.0.1' });
+      expect(readListenOptions({ PORT: '0' })).toEqual({ port: 0 });
+    });
+
+    it.each(['abc', '-1', '65536', '80.5'])('refuses PORT=%s', (port) => {
+      expect(() => readListenOptions({ PORT: port })).toThrow('PORT must be a whole number from 0 to 65535');
     });
   });
 });
