@@ -70,7 +70,7 @@ jobs:
       - name: Smoke test image
         run: |
           docker run -d --name baby-model -p 3000:3000 -e MASTER_KEY=$(openssl rand -hex 32) baby-model
-          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3000/api/health
+          curl --retry 10 --retry-connrefused --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:3000/api/health
           curl -fsS http://127.0.0.1:3000/ | grep -q '<title>'
           docker stop baby-model
           test "$(docker inspect -f '{{.State.ExitCode}}' baby-model)" = 0
