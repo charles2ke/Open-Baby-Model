@@ -48,6 +48,8 @@ const CAPTIONS = {
     'A model answers only from the documents it learned from, quoted and cited',
   '20-ergo-answer.png':
     'With Amazon Ergo configured, answers are written from the best-matching passages and cited by number (shown with a local stand-in for Ergo)',
+  '21-live-demo.png':
+    'The live demo on GitHub Pages runs the portal entirely in the browser, with a sample vault to try',
 };
 
 function replaceSection(markdown, name, body) {

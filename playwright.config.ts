@@ -4,6 +4,8 @@ const PORT = Number(process.env.E2E_PORT ?? 4173);
 /** A local stand-in for Amazon Ergo, and a second portal configured to ask it. */
 const FAKE_ERGO_PORT = PORT + 1;
 const ERGO_PORT = PORT + 2;
+/** The demo website GitHub Pages publishes, built and served as static files. */
+const DEMO_SITE_PORT = PORT + 3;
 const RUN = Date.now();
 const LIMITS = { AUTH_RATE_LIMIT: '1000', GLOBAL_RATE_LIMIT: '1000' };
 
@@ -56,6 +58,12 @@ export default defineConfig({
         ERGO_REASONING_EFFORT: '',
         ERGO_TIMEOUT_MS: '',
       },
+    },
+    {
+      command: `npm run demo:build && npx tsx tests/e2e/demo-site.ts`,
+      url: `http://127.0.0.1:${DEMO_SITE_PORT}/health`,
+      reuseExistingServer: false,
+      env: { DEMO_SITE_PORT: String(DEMO_SITE_PORT) },
     },
   ],
 });
