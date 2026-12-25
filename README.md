@@ -265,6 +265,10 @@ can read a chunk that belongs to another account.
 ### With Amazon Ergo configured, answers are written from the best-matching passages and cited by number (shown with a local stand-in for Ergo)
 
 ![With Amazon Ergo configured, answers are written from the best-matching passages and cited by number (shown with a local stand-in for Ergo)](docs/screenshots/20-ergo-answer.png)
+
+### The live demo on GitHub Pages runs the portal entirely in the browser, with a sample vault to try
+
+![The live demo on GitHub Pages runs the portal entirely in the browser, with a sample vault to try](docs/screenshots/21-live-demo.png)
 <!-- screenshots:end -->
 
 ## Security and privacy design
@@ -719,7 +723,9 @@ encrypted in the tab's session storage, nothing is sent anywhere, and reloading
 the page signs out. **Open the sample vault** signs in to an account with sample
 documents and a trained model. Amazon Ergo and rate limits are not part of the
 demo. `tests/unit/demo-backend.test.ts` checks that the demo answers requests as
-the server does.
+the server does, and `tests/e2e/demo.spec.ts` builds the site and serves it under
+`/Open-Baby-Model/`, as GitHub Pages does, to open the sample vault and ask it a
+question in a real browser without any request leaving the site.
 
 The sample email `sample@example.com` is reserved and its public password cannot
 be changed. If an older account already uses that email with another password,
