@@ -4,10 +4,23 @@ const SHOTS = 'docs/screenshots';
 const E2E_PORT = Number(process.env.E2E_PORT ?? 4173);
 /** The demo website, served from `site/` under the repository's path as GitHub Pages does. */
 const DEMO = `http://127.0.0.1:${E2E_PORT + 3}/Open-Baby-Model/`;
+const DEMO_URL = new URL(DEMO);
+
+function isDemoSiteRequest(requestUrl: string): boolean {
+  const url = new URL(requestUrl);
+  return url.origin === DEMO_URL.origin && url.pathname.startsWith(DEMO_URL.pathname);
+}
+
+test('the demo network check rejects requests outside the site', () => {
+  expect(isDemoSiteRequest(`${DEMO}app.js`)).toBe(true);
+  expect(isDemoSiteRequest('https://example.com/Open-Baby-Model/collect?question=test')).toBe(false);
+  expect(isDemoSiteRequest(`http://127.0.0.1:${E2E_PORT + 4}/Open-Baby-Model/app.js`)).toBe(false);
+  expect(isDemoSiteRequest(new URL('/other/app.js', DEMO).href)).toBe(false);
+});
 
 test('the demo website runs the portal in the browser with a sample vault', async ({ page }) => {
   const requests: string[] = [];
-  page.on('request', (request) => requests.push(new URL(request.url()).pathname));
+  page.on('request', (request) => requests.push(request.url()));
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
 
@@ -27,7 +40,7 @@ test('the demo website runs the portal in the browser with a sample vault', asyn
   await page.screenshot({ path: `${SHOTS}/21-live-demo.png`, fullPage: true, animations: 'disabled' });
 
   // Nothing is fetched from anywhere but the site's own files, so nothing asked leaves the browser.
-  expect(requests.filter((pathname) => !pathname.startsWith('/Open-Baby-Model/'))).toEqual([]);
-  expect(requests.filter((pathname) => pathname.includes('/api/'))).toEqual([]);
+  expect(requests.filter((url) => !isDemoSiteRequest(url))).toEqual([]);
+  expect(requests.filter((url) => new URL(url).pathname.includes('/api/'))).toEqual([]);
   expect(errors).toEqual([]);
 });
