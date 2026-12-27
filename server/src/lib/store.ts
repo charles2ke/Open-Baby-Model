@@ -431,7 +431,9 @@ export class Store {
       return undefined;
     }
     this.audit(user.id, 'document.delete', `document=${documentId}`);
-    cleared.forEach((modelId) => this.audit(user.id, 'slm.clear', `model=${modelId}`));
+    for (const modelId of cleared) {
+      this.audit(user.id, 'slm.clear', `model=${modelId}`);
+    }
     return { clearedModels: cleared.length };
   }
 
@@ -536,7 +538,9 @@ export class Store {
         user.id,
       );
       this.statement('deleteModelDocuments').run(modelId, user.id);
-      rows.forEach((row) => insertModelDocument.run(modelId, row.id, user.id));
+      for (const row of rows) {
+        insertModelDocument.run(modelId, row.id, user.id);
+      }
     })();
     this.audit(user.id, 'slm.train', `model=${modelId} documents=${rows.length}`);
     return this.getModel(user.id, modelId);

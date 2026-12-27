@@ -296,5 +296,6 @@ export function isPlainText(buffer: Buffer): boolean {
     return false;
   }
   // eslint-disable-next-line no-control-regex
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: This rejects the control characters that the pattern explicitly lists.
   return !/[\u0000-\u0008\u000E-\u001F]/.test(text);
 }

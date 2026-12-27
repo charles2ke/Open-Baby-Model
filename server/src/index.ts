@@ -9,13 +9,16 @@ const app = createApp({ config });
 
 const server = http.createServer(app);
 server.listen({ port, host }, () => {
-  process.stdout.write(`baby-model portal listening on http://${host ?? 'localhost'}:${port}\n`);
+  log('info', 'server.listening', { host: host ?? 'localhost', port });
   if (config.ergo) {
-    process.stdout.write(
-      `Amazon Ergo (${config.ergo.model}) at ${new URL(config.ergo.baseUrl).host} writes answers from the passages that best match each question\n`,
-    );
+    log('info', 'ergo.enabled', { model: config.ergo.model });
   }
 });
+
+function log(level: 'info' | 'error', event: string, fields: Record<string, string | number>): void {
+  const record = JSON.stringify({ ...fields, timestamp: new Date().toISOString(), level, event });
+  (level === 'error' ? process.stderr : process.stdout).write(`${record}\n`);
+}
 
 /** How long in-flight requests may take to finish before the process exits anyway. */
 const SHUTDOWN_GRACE_MS = 10_000;
@@ -26,7 +29,7 @@ function shutdown(signal: NodeJS.Signals): void {
     return;
   }
   shuttingDown = true;
-  process.stdout.write(`${signal} received, shutting down\n`);
+  log('info', 'server.shutdown', { signal });
   // Stop accepting connections and let in-flight requests finish, then close
   // the database so that its write-ahead log is checkpointed.
   server.close(() => {
@@ -35,7 +38,7 @@ function shutdown(signal: NodeJS.Signals): void {
   });
   server.closeIdleConnections();
   setTimeout(() => {
-    process.stderr.write('Requests still running after the grace period; exiting\n');
+    log('error', 'server.shutdown_timeout', { gracePeriodMs: SHUTDOWN_GRACE_MS });
     process.exit(1);
   }, SHUTDOWN_GRACE_MS).unref();
 }

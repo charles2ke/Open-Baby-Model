@@ -253,7 +253,9 @@ describe('models', () => {
     const money = store.createModel(owner.id, 'Money', ['finance'], 2);
     const everything = store.createModel(owner.id, 'Everything', ['finance', 'health'], 2);
     const health = store.createModel(owner.id, 'Health', ['health'], 2);
-    [money, everything, health].forEach(({ id }) => store.trainModel(owner, id, 1000));
+    [money, everything, health].forEach(({ id }) => {
+      store.trainModel(owner, id, 1000);
+    });
 
     expect(store.deleteDocument(owner, payslip.id)).toEqual({ clearedModels: 2 });
     for (const { id } of [money, everything]) {

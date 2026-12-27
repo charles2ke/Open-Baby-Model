@@ -11,7 +11,12 @@
  */
 // A namespace import, unlike the server's `{ z }`, lets the bundler leave out zod's locales.
 import * as z from 'zod';
-import { getIntegration, listIntegrations, runIntegration } from '../server/src/lib/integrations.js';
+import {
+  type ImportedDocument,
+  getIntegration,
+  listIntegrations,
+  runIntegration,
+} from '../server/src/lib/integrations.js';
 import { answerQuestion, NO_ANSWER, NO_MODEL_ANSWER, type IndexedChunk } from '../server/src/lib/model.js';
 import { listSkills } from '../server/src/lib/skills.js';
 import {
@@ -34,7 +39,7 @@ export const CATEGORIES = ['health', 'finance', 'professional', 'education', 'ot
 export const MAX_MODELS = 10;
 const MAX_TRAINING_WORDS = 100_000;
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
-/** The size at which multer refuses a text field of a form on the server: fields must stay under it. */
+/** The maximum size of a text field accepted by multer on the server. */
 const MAX_FIELD_BYTES = 1024 * 1024;
 
 /** PBKDF2-SHA-256 iterations for new passwords, as OWASP recommends. */
@@ -439,7 +444,7 @@ function upload({ body, form }: DemoRequest): { fields: Record<string, unknown>;
     if (typeof value === 'string') {
       // Browsers send a form's text with CRLF line breaks, so that is what the server stores.
       const text = value.replace(/\r?\n|\r/g, '\r\n');
-      if (encoder.encode(text).byteLength >= MAX_FIELD_BYTES) {
+      if (encoder.encode(text).byteLength > MAX_FIELD_BYTES) {
         throw new Refusal(413, 'Upload too large');
       }
       fields[name] = text;
@@ -656,7 +661,7 @@ export function createDemoBackend({
     if (!parsed.success) {
       throw new Refusal(400, 'An export file or its contents are required');
     }
-    let imported;
+    let imported: ImportedDocument;
     try {
       imported = runIntegration(integration, parsed.data.content);
     } catch (error) {
@@ -806,14 +811,18 @@ export function createDemoBackend({
       wrappedKey: await seal(await passwordKey(newPassword, salt, iterations), unlocked.raw),
     });
     const others = otherSessions(visitor);
-    [...others, visitor.token].forEach((token) => sessions.delete(token));
+    for (const token of [...others, visitor.token]) {
+      sessions.delete(token);
+    }
     const session = signIn(visitor.account.email, unlocked.key);
     return { body: { csrfToken: session.csrfToken, signedOutSessions: others.length } };
   }
 
   function signOutOthers(_request: DemoRequest, visitor: Visitor): Reply {
     const others = otherSessions(visitor);
-    others.forEach((token) => sessions.delete(token));
+    for (const token of others) {
+      sessions.delete(token);
+    }
     return { body: { signedOut: others.length } };
   }
 
