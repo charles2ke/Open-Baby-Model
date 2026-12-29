@@ -9,8 +9,11 @@ import {
   unwrapDataKey,
   verifyPassword,
 } from './crypto.js';
-import { chunkText } from './text.js';
-import type { IndexedChunk } from './model.js';
+import type { BackupContent } from './backup.js';
+import type { Source } from './formats.js';
+import { findDuplicates, type Duplicate } from './similarity.js';
+import { sectionsOf } from './text.js';
+import type { Answer, IndexedChunk } from './model.js';
 import { LanguageModel, LanguageModelError, trainLanguageModel, type TrainingReport } from './slm.js';
 
 export interface UserRow {
@@ -34,6 +37,8 @@ export interface DocumentSummary {
   category: string;
   byteSize: number;
   createdAt: string;
+  /** What the text was read from; left out for plain text. */
+  source?: Source;
 }
 
 export interface StoredDocument extends DocumentSummary {
@@ -64,11 +69,51 @@ export interface ModelSummary {
 /** Most models one user may have, which bounds the space their trained models take. */
 export const MAX_MODELS = 10;
 
+export interface NoteEntry extends Answer {
+  question: string;
+}
+
+/** Answers kept together, each still with its citations. */
+export interface Note {
+  id: number;
+  title: string;
+  createdAt: string;
+  entries: NoteEntry[];
+}
+
+export interface AccountExport {
+  email: string;
+  createdAt: string;
+  documents: StoredDocument[];
+  models: Array<ModelSummary & { documentIds: number[] }>;
+  notes: Note[];
+}
+
+/** Most notes one user may have. */
+export const MAX_NOTES = 200;
+
+/** The user already has as many notes as they may. */
+export class NoteLimitError extends Error {}
+
+/** A backup can only be restored into an account that holds nothing yet. */
+export class VaultNotEmptyError extends Error {}
+
 interface DocumentRow {
   id: number;
   title: string;
   category: string;
   byte_size: number;
+  created_at: string;
+  source: Source;
+}
+
+interface ContentRow extends DocumentRow {
+  content_encrypted: string;
+}
+
+interface NoteRow {
+  id: number;
+  content_encrypted: string;
   created_at: string;
 }
 
@@ -79,6 +124,7 @@ interface ChunkRow {
   text_encrypted: string;
   title: string;
   category: string;
+  page: number | null;
 }
 
 interface ModelRow {
@@ -101,6 +147,7 @@ function toDocumentSummary(row: DocumentRow): DocumentSummary {
     category: row.category,
     byteSize: row.byte_size,
     createdAt: row.created_at,
+    ...(row.source === 'text' ? {} : { source: row.source }),
   };
 }
 
@@ -161,23 +208,39 @@ const SQL = {
     'SELECT COUNT(*) AS count FROM sessions WHERE user_id = ? AND token_hash != ? AND expires_at > ?',
   deleteOtherSessions: 'DELETE FROM sessions WHERE user_id = ? AND token_hash != ?',
   insertDocument:
-    'INSERT INTO documents (user_id, title, category, byte_size, content_encrypted, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-  insertChunk: 'INSERT INTO chunks (document_id, user_id, position, text_encrypted) VALUES (?, ?, ?, ?)',
+    'INSERT INTO documents (user_id, title, category, byte_size, content_encrypted, created_at, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  insertChunk: 'INSERT INTO chunks (document_id, user_id, position, text_encrypted, page) VALUES (?, ?, ?, ?, ?)',
   listDocuments:
-    'SELECT id, title, category, byte_size, created_at FROM documents WHERE user_id = ? ORDER BY id DESC',
+    'SELECT id, title, category, byte_size, created_at, source FROM documents WHERE user_id = ? ORDER BY id DESC',
   selectDocumentContent:
-    'SELECT id, title, category, byte_size, content_encrypted, created_at FROM documents WHERE id = ? AND user_id = ?',
+    'SELECT id, title, category, byte_size, content_encrypted, created_at, source FROM documents WHERE id = ? AND user_id = ?',
   deleteDocument: 'DELETE FROM documents WHERE id = ? AND user_id = ?',
   deleteChunksForDocument: 'DELETE FROM chunks WHERE document_id = ? AND user_id = ?',
-  chunksForUser: `SELECT c.id AS chunk_id, c.document_id, c.position, c.text_encrypted, d.title, d.category
+  chunksForUser: `SELECT c.id AS chunk_id, c.document_id, c.position, c.text_encrypted, c.page, d.title, d.category
      FROM chunks c JOIN documents d ON d.id = c.document_id
      WHERE c.user_id = ? ORDER BY c.id`,
+  newestContents:
+    'SELECT id, title, content_encrypted FROM documents WHERE user_id = ? AND id != ? ORDER BY id DESC',
+  insertNote: 'INSERT INTO notes (user_id, content_encrypted, created_at) VALUES (?, ?, ?)',
+  insertNoteDocument: 'INSERT INTO note_documents (note_id, document_id) VALUES (?, ?)',
+  countNotes: 'SELECT COUNT(*) AS count FROM notes WHERE user_id = ?',
+  listNotes: 'SELECT id, content_encrypted, created_at FROM notes WHERE user_id = ? ORDER BY id DESC',
+  deleteNote: 'DELETE FROM notes WHERE id = ? AND user_id = ?',
+  deleteNotesForDocument: `DELETE FROM notes WHERE user_id = ?
+     AND id IN (SELECT note_id FROM note_documents WHERE document_id = ?)`,
+  deleteNotesForUser: 'DELETE FROM notes WHERE user_id = ?',
+  countHoldings: `SELECT (SELECT COUNT(*) FROM documents WHERE user_id = @user)
+     + (SELECT COUNT(*) FROM models WHERE user_id = @user)
+     + (SELECT COUNT(*) FROM notes WHERE user_id = @user) AS count`,
+  restoreModel: `INSERT INTO models
+     (user_id, name, categories, ngram_order, created_at, trained_at, report, artifact_encrypted)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   deleteChunksForUser: 'DELETE FROM chunks WHERE user_id = ?',
   deleteDocumentsForUser: 'DELETE FROM documents WHERE user_id = ?',
   deleteUser: 'DELETE FROM users WHERE id = ?',
   anonymiseAudit: 'UPDATE audit_log SET user_id = NULL WHERE user_id = ?',
   exportDocuments:
-    'SELECT id, title, category, byte_size, content_encrypted, created_at FROM documents WHERE user_id = ? ORDER BY id',
+    'SELECT id, title, category, byte_size, content_encrypted, created_at, source FROM documents WHERE user_id = ? ORDER BY id',
   insertModel:
     'INSERT INTO models (user_id, name, categories, ngram_order, created_at) VALUES (?, ?, ?, ?, ?)',
   countModels: 'SELECT COUNT(*) AS count FROM models WHERE user_id = ?',
@@ -192,12 +255,12 @@ const SQL = {
     'UPDATE models SET artifact_encrypted = NULL, report = NULL, trained_at = NULL WHERE id = ? AND user_id = ?',
   insertModelDocument: 'INSERT INTO model_documents (model_id, document_id, user_id) VALUES (?, ?, ?)',
   deleteModelDocuments: 'DELETE FROM model_documents WHERE model_id = ? AND user_id = ?',
-  modelDocuments: `SELECT d.id, d.title, d.category, d.byte_size, d.created_at
+  modelDocuments: `SELECT d.id, d.title, d.category, d.byte_size, d.created_at, d.source
      FROM model_documents md JOIN documents d ON d.id = md.document_id
      WHERE md.model_id = ? AND md.user_id = ? ORDER BY d.id DESC`,
   modelsForDocument:
     'SELECT model_id FROM model_documents WHERE document_id = ? AND user_id = ? ORDER BY model_id',
-  chunksForModel: `SELECT c.id AS chunk_id, c.document_id, c.position, c.text_encrypted, d.title, d.category
+  chunksForModel: `SELECT c.id AS chunk_id, c.document_id, c.position, c.text_encrypted, c.page, d.title, d.category
      FROM chunks c JOIN documents d ON d.id = c.document_id
      JOIN model_documents md ON md.document_id = c.document_id AND md.user_id = c.user_id
      WHERE md.model_id = ? AND c.user_id = ? ORDER BY c.id`,
@@ -347,34 +410,60 @@ export class Store {
     return signedOut;
   }
 
+  /** Stores a document with its sections, encrypted. Runs inside the caller's transaction. */
+  private insertDocument(
+    userId: number,
+    dataKey: Buffer,
+    document: Omit<StoredDocument, 'id' | 'byteSize'>,
+  ): DocumentSummary {
+    const { title, category, content, createdAt, source = 'text' } = document;
+    const byteSize = Buffer.byteLength(content, 'utf8');
+    const info = this.statement('insertDocument').run(
+      userId,
+      title,
+      category,
+      byteSize,
+      encrypt(dataKey, content),
+      createdAt,
+      source,
+    );
+    const id = Number(info.lastInsertRowid);
+    sectionsOf(content).forEach(({ text, page }, index) => {
+      this.statement('insertChunk').run(id, userId, index, encrypt(dataKey, text), page ?? null);
+    });
+    return { id, title, category, byteSize, createdAt, ...(source === 'text' ? {} : { source }) };
+  }
+
   addDocument(
     user: UserRow,
     title: string,
     category: Category,
     content: string,
+    source: Source = 'text',
   ): DocumentSummary {
     const dataKey = this.dataKeyFor(user);
     const createdAt = new Date().toISOString();
-    const byteSize = Buffer.byteLength(content, 'utf8');
-    const insertDocument = this.statement('insertDocument');
-    const insertChunk = this.statement('insertChunk');
-    const documentId = this.db.transaction(() => {
-      const info = insertDocument.run(
-        user.id,
-        title,
-        category,
-        byteSize,
-        encrypt(dataKey, content),
-        createdAt,
-      );
-      const id = Number(info.lastInsertRowid);
-      chunkText(content).forEach((chunk, index) => {
-        insertChunk.run(id, user.id, index, encrypt(dataKey, chunk));
-      });
-      return id;
-    })();
-    this.audit(user.id, 'document.create', `document=${documentId}`);
-    return { id: documentId, title, category, byteSize, createdAt };
+    const document = this.db.transaction(() =>
+      this.insertDocument(user.id, dataKey, { title, category, content, createdAt, source }),
+    )();
+    this.audit(user.id, 'document.create', `document=${document.id}`);
+    return document;
+  }
+
+  /** The user's other documents that hold the same text as `content`, or most of it. */
+  duplicatesOf(user: UserRow, documentId: number, content: string): Duplicate[] {
+    const dataKey = this.dataKeyFor(user);
+    const rows = this.statement('newestContents').iterate(user.id, documentId) as Iterable<{
+      id: number;
+      title: string;
+      content_encrypted: string;
+    }>;
+    function* others(): Generator<{ id: number; title: string; content: string }> {
+      for (const { id, title, content_encrypted: encrypted } of rows) {
+        yield { id, title, content: decrypt(dataKey, encrypted) };
+      }
+    }
+    return findDuplicates(content, others());
   }
 
   listDocuments(userId: number): DocumentSummary[] {
@@ -384,39 +473,32 @@ export class Store {
   /** Returns a document only when it belongs to the requesting user. */
   getDocumentContent(user: UserRow, documentId: number): StoredDocument | undefined {
     const row = this.statement('selectDocumentContent').get(documentId, user.id) as
-      | {
-          id: number;
-          title: string;
-          category: string;
-          byte_size: number;
-          content_encrypted: string;
-          created_at: string;
-        }
+      | ContentRow
       | undefined;
-    if (!row) {
-      return undefined;
-    }
-    return {
-      id: row.id,
-      title: row.title,
-      category: row.category,
-      byteSize: row.byte_size,
-      createdAt: row.created_at,
-      content: decrypt(this.dataKeyFor(user), row.content_encrypted),
-    };
+    return row && this.decryptDocument(this.dataKeyFor(user), row);
+  }
+
+  private decryptDocument(dataKey: Buffer, row: ContentRow): StoredDocument {
+    return { ...toDocumentSummary(row), content: decrypt(dataKey, row.content_encrypted) };
   }
 
   /**
    * Deletes a document and its chunks. Every model that learned from it is
    * cleared in the same transaction, so that nothing derived from the
-   * document outlives it, and must be trained again. Returns how many models
-   * were cleared, or `undefined` when the user has no such document.
+   * document outlives it, and must be trained again; notes that quote it are
+   * deleted. Returns how many models and notes that was, or `undefined` when
+   * the user has no such document.
    */
-  deleteDocument(user: UserRow, documentId: number): { clearedModels: number } | undefined {
+  deleteDocument(
+    user: UserRow,
+    documentId: number,
+  ): { clearedModels: number; deletedNotes: number } | undefined {
+    let deletedNotes = 0;
     const cleared = this.db.transaction(() => {
       const models = this.statement('modelsForDocument').all(documentId, user.id) as Array<{
         model_id: number;
       }>;
+      deletedNotes = this.statement('deleteNotesForDocument').run(user.id, documentId).changes;
       if (this.statement('deleteDocument').run(documentId, user.id).changes === 0) {
         return undefined;
       }
@@ -432,7 +514,7 @@ export class Store {
     }
     this.audit(user.id, 'document.delete', `document=${documentId}`);
     cleared.forEach((modelId) => this.audit(user.id, 'slm.clear', `model=${modelId}`));
-    return { clearedModels: cleared.length };
+    return { clearedModels: cleared.length, deletedNotes };
   }
 
   private decryptChunks(user: UserRow, rows: ChunkRow[]): IndexedChunk[] {
@@ -443,6 +525,7 @@ export class Store {
       documentTitle: row.title,
       category: row.category,
       position: row.position,
+      ...(row.page === null ? {} : { page: row.page }),
       text: decrypt(dataKey, row.text_encrypted),
     }));
   }
@@ -563,11 +646,141 @@ export class Store {
     return deleted;
   }
 
+  /**
+   * Keeps answers as a note. It is linked to every document it quotes, so
+   * that deleting one of them deletes the note as well.
+   */
+  addNote(user: UserRow, title: string, entries: NoteEntry[]): Note {
+    const createdAt = new Date().toISOString();
+    const id = this.db.transaction(() => {
+      const { count } = this.statement('countNotes').get(user.id) as { count: number };
+      if (count >= MAX_NOTES) {
+        throw new NoteLimitError(`You can have up to ${MAX_NOTES} notes. Delete one before saving another.`);
+      }
+      return this.insertNote(user.id, this.dataKeyFor(user), { title, createdAt, entries });
+    })();
+    this.audit(user.id, 'note.create', `note=${id}`);
+    return { id, title, createdAt, entries };
+  }
+
+  /** Stores a note, encrypted. Runs inside the caller's transaction. */
+  private insertNote(userId: number, dataKey: Buffer, note: Omit<Note, 'id'>): number {
+    const { title, createdAt, entries } = note;
+    const info = this.statement('insertNote').run(
+      userId,
+      encrypt(dataKey, JSON.stringify({ title, entries })),
+      createdAt,
+    );
+    const id = Number(info.lastInsertRowid);
+    const cited = new Set(entries.flatMap(({ citations }) => citations.map(({ documentId }) => documentId)));
+    cited.forEach((documentId) => this.statement('insertNoteDocument').run(id, documentId));
+    return id;
+  }
+
+  /** The user's notes, newest first. */
+  listNotes(user: UserRow): Note[] {
+    const dataKey = this.dataKeyFor(user);
+    return (this.statement('listNotes').all(user.id) as NoteRow[]).map((row) => {
+      const { title, entries } = JSON.parse(decrypt(dataKey, row.content_encrypted)) as Pick<Note, 'title' | 'entries'>;
+      return { id: row.id, title, createdAt: row.created_at, entries };
+    });
+  }
+
+  deleteNote(userId: number, noteId: number): boolean {
+    const deleted = this.statement('deleteNote').run(noteId, userId).changes > 0;
+    if (deleted) {
+      this.audit(userId, 'note.delete', `note=${noteId}`);
+    }
+    return deleted;
+  }
+
+  /** Decrypts everything the user keeps, trained models included, to be sealed in a backup. */
+  backupContent(user: UserRow): BackupContent {
+    const dataKey = this.dataKeyFor(user);
+    const { documents, models, notes } = this.readAccount(user);
+    return {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      documents: documents as BackupContent['documents'],
+      models: models.map(({ id, name, categories, order, createdAt, trainedAt, report, documentIds }) => {
+        const { artifact_encrypted: artifact } = this.statement('selectModelArtifact').get(id, user.id) as {
+          artifact_encrypted: string | null;
+        };
+        return {
+          name,
+          categories,
+          order,
+          createdAt,
+          trainedAt,
+          report,
+          artifact: artifact && decrypt(dataKey, artifact),
+          documentIds,
+        };
+      }),
+      notes,
+    };
+  }
+
+  /**
+   * Puts a backup into an account that holds nothing yet, encrypted with that
+   * account's own key. Everything is restored or nothing is. Documents get new
+   * ids here, so models and citations are pointed at those.
+   */
+  restoreContent(user: UserRow, backup: BackupContent): { documents: number; models: number; notes: number } {
+    const dataKey = this.dataKeyFor(user);
+    this.db.transaction(() => {
+      const { count } = this.statement('countHoldings').get({ user: user.id }) as { count: number };
+      if (count > 0) {
+        throw new VaultNotEmptyError(
+          'A backup can only be restored into an account with no documents, models or notes.',
+        );
+      }
+      const ids = new Map<number, number>();
+      for (const document of backup.documents) {
+        ids.set(document.id, this.insertDocument(user.id, dataKey, document).id);
+      }
+      // Both are listed newest first, and get their ids in the order they were made.
+      for (const model of [...backup.models].reverse()) {
+        const info = this.statement('restoreModel').run(
+          user.id,
+          model.name,
+          JSON.stringify(model.categories),
+          model.order,
+          model.createdAt,
+          model.trainedAt,
+          model.report && JSON.stringify(model.report),
+          model.artifact && encrypt(dataKey, model.artifact),
+        );
+        for (const documentId of model.documentIds) {
+          this.statement('insertModelDocument').run(info.lastInsertRowid, ids.get(documentId), user.id);
+        }
+      }
+      for (const { title, createdAt, entries } of [...backup.notes].reverse()) {
+        const remapped = entries.map((entry) => ({
+          ...entry,
+          citations: entry.citations.map((citation) => ({
+            ...citation,
+            documentId: ids.get(citation.documentId) as number,
+          })),
+        }));
+        this.insertNote(user.id, dataKey, { title, createdAt, entries: remapped });
+      }
+    })();
+    const restored = {
+      documents: backup.documents.length,
+      models: backup.models.length,
+      notes: backup.notes.length,
+    };
+    this.audit(user.id, 'account.restore', `documents=${restored.documents}`);
+    return restored;
+  }
+
   /** Deletes the account and everything derived from it (GDPR erasure). */
   deleteAccount(userId: number): void {
     this.db.transaction(() => {
       this.statement('deleteModelDocumentsForUser').run(userId);
       this.statement('deleteModelsForUser').run(userId);
+      this.statement('deleteNotesForUser').run(userId);
       this.statement('deleteChunksForUser').run(userId);
       this.statement('deleteDocumentsForUser').run(userId);
       this.statement('deleteSessionsForUser').run(userId);
@@ -582,43 +795,30 @@ export class Store {
    * listed with the documents they learned from, but not their n-gram tables,
    * which are derived from those documents and rebuilt by training again.
    */
-  exportAccount(user: UserRow): {
-    email: string;
-    createdAt: string;
-    documents: StoredDocument[];
-    models: Array<ModelSummary & { documentIds: number[] }>;
-  } {
+  exportAccount(user: UserRow): AccountExport {
+    this.audit(user.id, 'account.export');
+    return this.readAccount(user);
+  }
+
+  private readAccount(user: UserRow): AccountExport {
     const dataKey = this.dataKeyFor(user);
-    const rows = this.statement('exportDocuments').all(user.id) as Array<{
-      id: number;
-      title: string;
-      category: string;
-      byte_size: number;
-      content_encrypted: string;
-      created_at: string;
-    }>;
     const links = this.statement('exportModelDocuments').all(user.id) as Array<{
       model_id: number;
       document_id: number;
     }>;
-    this.audit(user.id, 'account.export');
     return {
       email: user.email,
       createdAt: user.created_at,
-      documents: rows.map((row) => ({
-        id: row.id,
-        title: row.title,
-        category: row.category,
-        byteSize: row.byte_size,
-        createdAt: row.created_at,
-        content: decrypt(dataKey, row.content_encrypted),
-      })),
+      documents: (this.statement('exportDocuments').all(user.id) as ContentRow[]).map((row) =>
+        this.decryptDocument(dataKey, row),
+      ),
       models: this.listModels(user.id).map((model) => ({
         ...model,
         documentIds: links
           .filter((link) => link.model_id === model.id)
           .map((link) => link.document_id),
       })),
+      notes: this.listNotes(user),
     };
   }
 }

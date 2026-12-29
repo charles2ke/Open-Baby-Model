@@ -4,11 +4,12 @@ import { createApp } from '../../server/src/app.js';
 import type { AppConfig } from '../../server/src/lib/config.js';
 import { generateDataKey } from '../../server/src/lib/crypto.js';
 import { openDatabase } from '../../server/src/lib/db.js';
-import { CATEGORIES as STORE_CATEGORIES, MAX_MODELS as STORE_MAX_MODELS } from '../../server/src/lib/store.js';
+import { CATEGORIES as STORE_CATEGORIES, MAX_MODELS as STORE_MAX_MODELS, MAX_NOTES as STORE_MAX_NOTES } from '../../server/src/lib/store.js';
 import {
   CATEGORIES,
   ITERATIONS,
   MAX_MODELS,
+  MAX_NOTES,
   SAMPLE_EMAIL,
   SAMPLE_PASSWORD,
   createDemoBackend,
@@ -58,6 +59,9 @@ function serverConfig(): AppConfig {
     masterKey: generateDataKey(),
     secureCookies: false,
     maxUploadBytes: 2 * MiB,
+    maxFileBytes: 20 * MiB,
+    extractTimeoutMs: 60_000,
+    maxBackupBytes: 200 * MiB,
     sessionTtlMs: 60_000,
     maxTrainingWords: 100_000,
   };
@@ -185,6 +189,7 @@ describe('demo backend', () => {
   it('uses the server categories and model limit', () => {
     expect(CATEGORIES).toEqual(STORE_CATEGORIES);
     expect(MAX_MODELS).toBe(STORE_MAX_MODELS);
+    expect(MAX_NOTES).toBe(STORE_MAX_NOTES);
   });
 
   it('answers every route the server has as the server does', async () => {
@@ -195,10 +200,15 @@ describe('demo backend', () => {
         ? Object.keys(route.methods).map((method): Step => [0, method.toUpperCase() as Method, route.path])
         : [],
     );
-    expect(routes).toHaveLength(25);
+    expect(routes).toHaveLength(43);
     const server = serverClient();
     const demo = demoClient();
     for (const [, method, path] of routes) {
+      if (path === '/api/features') {
+        // The one route meant to differ: it says what a page without a server cannot do.
+        expect((await demo.send(method, path)).body).toEqual({ files: false, secondFactor: false, passkeys: false, backup: false });
+        continue;
+      }
       const url = path.replace(/:\w+/g, '1');
       expect(await demo.send(method, url), `${method} ${path}`).toEqual(await server.send(method, url));
     }
@@ -305,6 +315,69 @@ describe('demo backend', () => {
       'Clinic letter',
     ]);
     expect(exported?.body.documents[1].content).toBe('Net pay was 4200 EUR.\r\nThe bonus was paid in June.');
+  });
+
+  it('scopes, follows up, searches, reminds and keeps notes as the server does', async () => {
+    const statement = 'Date,Description,Amount\n2025-01-02,Harbour Bank repayment,-1450\n2025-01-09,Net pay,4200';
+    const letter = 'Passport issued 1 May 2020, expires 1 May 2030.\fThe passport number is held by the bank.';
+    const replies = await expectSameReplies([
+      register,
+      [201, 'POST', '/api/documents', { json: { title: 'Blood panel', category: 'health', content: BLOOD_PANEL } }],
+      [201, 'POST', '/api/documents', { json: { title: 'Mortgage', category: 'finance', content: MORTGAGE } }],
+      [201, 'POST', '/api/documents', { json: { title: 'Passport', category: 'other', content: letter } }],
+      [201, 'POST', '/api/documents', { fields: { category: 'finance' }, files: [{ name: 'statement.csv', content: statement }] }],
+      [201, 'POST', '/api/documents', { fields: { category: 'other' }, files: [{ name: 'notes.md', content: '# Home\n\n- **Boiler** serviced in 2024.' }] }],
+      [201, 'POST', '/api/documents', { json: { title: 'Mortgage again', category: 'finance', content: `${MORTGAGE}\nA fee was paid.` } }],
+      [200, 'GET', '/api/documents'],
+      [200, 'POST', '/api/ask', { json: { question: 'What is the monthly repayment?', categories: ['health'] } }],
+      [200, 'POST', '/api/ask', { json: { question: 'What is the monthly repayment?', documentIds: [2] } }],
+      [200, 'POST', '/api/ask', { json: { question: 'When does the passport expire?', documentIds: [1], categories: ['other'] } }],
+      [404, 'POST', '/api/ask', { json: { question: 'What is the monthly repayment?', documentIds: [2, 99] } }],
+      [400, 'POST', '/api/ask', { json: { question: 'What is the monthly repayment?', documentIds: [] } }],
+      [200, 'POST', '/api/ask', { json: { question: 'And when was that taken?', history: ['What was my HDL cholesterol?'] } }],
+      [400, 'POST', '/api/ask', { json: { question: 'And when?', history: Array(6).fill('What was it?') } }],
+      [201, 'POST', '/api/models', { json: { name: 'Money', categories: ['finance'] } }],
+      [200, 'POST', '/api/models/1/train'],
+      [200, 'POST', '/api/ask', { json: { question: 'What was my HDL cholesterol?', modelId: 1, documentIds: [1] } }],
+      [200, 'POST', '/api/search', { json: { query: 'mortgage repayments' } }],
+      [200, 'POST', '/api/search', { json: { query: 'passport', categories: ['other'] } }],
+      [200, 'POST', '/api/search', { json: { query: '...' } }],
+      [400, 'POST', '/api/search', { json: { query: 'x' } }],
+      [404, 'POST', '/api/search', { json: { query: 'passport', documentIds: [99] } }],
+      [200, 'GET', '/api/reminders'],
+      [201, 'POST', '/api/notes', { json: { title: 'Briefing', questions: ['What was my HDL cholesterol?', 'Where did I go on holiday?'] } }],
+      [201, 'POST', '/api/notes', { json: { title: 'Home', questions: ['When was the boiler serviced?'] } }],
+      [422, 'POST', '/api/notes', { json: { title: 'Nothing', questions: ['Where did I go on holiday?'] } }],
+      [400, 'POST', '/api/notes', { json: { title: '', questions: [] } }],
+      [404, 'POST', '/api/notes', { json: { title: 'Gone', questions: ['What was it?'], documentIds: [99] } }],
+      [200, 'GET', '/api/notes'],
+      [200, 'GET', '/api/account/export'],
+      [200, 'DELETE', '/api/documents/1'],
+      [200, 'GET', '/api/notes'],
+      [200, 'DELETE', '/api/notes/2'],
+      [404, 'DELETE', '/api/notes/2'],
+      [404, 'DELETE', '/api/notes/two'],
+      [200, 'GET', '/api/account/security'],
+      [415, 'POST', '/api/documents', { fields: { category: 'other' }, files: [{ name: 'x.bin', content: new Uint8Array(3 * MiB) }] }],
+    ]);
+    const of = (index: number) => replies[index]?.body;
+    expect(of(6).duplicates).toEqual([{ id: 2, title: 'Mortgage', identical: false }]);
+    expect(of(8).grounded).toBe(false);
+    expect(of(9).citations.map((citation: { documentId: number }) => citation.documentId)).toEqual([2]);
+    expect(of(10).citations[0]).toMatchObject({ documentId: 3, page: 1 });
+    expect(of(13)).toMatchObject({ grounded: true, followUpTo: 'What was my HDL cholesterol?' });
+    expect(of(17).grounded).toBe(false);
+    expect(of(23).reminders[0]).toMatchObject({ date: '2030-05-01', page: 1 });
+    expect(of(31)).toMatchObject({ ok: true, deletedNotes: 1 });
+  });
+
+  it('says what it leaves to the server', async () => {
+    const demo = demoClient();
+    await demo.send('POST', '/api/auth/register', registration);
+    const pdf = await demo.send('POST', '/api/documents', { fields: { category: 'other' }, files: [{ name: 'a.pdf', content: '%PDF-1.7' }] });
+    expect(pdf.status).toBe(415);
+    expect(pdf.body.error).toContain('demo only reads text');
+    expect((await demo.send('POST', '/api/account/backup', { json: {} })).status).toBe(501);
   });
 
   it('limits uploads and accounts as the server does', async () => {

@@ -21,6 +21,9 @@ function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     masterKey: generateDataKey(),
     secureCookies: false,
     maxUploadBytes: 64 * 1024,
+    maxFileBytes: 1024 * 1024,
+    extractTimeoutMs: 60_000,
+    maxBackupBytes: 1024 * 1024,
     sessionTtlMs: 60_000,
     maxTrainingWords: 10_000,
     ...overrides,
@@ -355,6 +358,7 @@ describe('api', () => {
     await authed(app, 'delete', `/api/documents/${created.body.document.id}`, session).expect(200, {
       ok: true,
       clearedModels: 0,
+      deletedNotes: 0,
     });
     const list = await authed(app, 'get', '/api/documents', session).expect(200);
     expect(list.body.documents).toEqual([]);
@@ -781,6 +785,7 @@ describe('api', () => {
       await authed(app, 'delete', `/api/documents/${panel.id}`, session).expect(200, {
         ok: true,
         clearedModels: 1,
+        deletedNotes: 0,
       });
       const detail = await authed(app, 'get', `/api/models/${body.model.id}`, session).expect(200);
       expect(detail.body).toMatchObject({ model: { status: 'untrained', report: null }, documents: [] });

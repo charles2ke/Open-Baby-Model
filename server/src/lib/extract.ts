@@ -1,0 +1,433 @@
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { createCanvas } from '@napi-rs/canvas';
+import { strFromU8, unzipSync } from 'fflate';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { createWorker, type Worker as OcrWorker } from 'tesseract.js';
+
+import { FileError, fileKind, rowsToText, type ConvertedText } from './formats.js';
+
+/**
+ * Reads the text of PDF and Office files and scans. Everything runs on this
+ * machine: the fonts, character maps and OCR language data come from installed
+ * packages, and nothing is downloaded. The files are untrusted, so this module
+ * is run in a worker thread that is stopped when it takes too long; see
+ * `extraction.ts`.
+ */
+
+/** Ends each page of a PDF's text, as `pdftotext` does, so citations can name the page. */
+const PAGE_END = '\f';
+
+const MAX_PDF_PAGES = 500;
+/** OCR takes seconds a page, so a scanned PDF may have far fewer pages. */
+const MAX_OCR_PAGES = 30;
+/** Largest page rendered for OCR: an A4 page at 200 dots per inch is under 4 million pixels. */
+const MAX_PAGE_PIXELS = 8_000_000;
+const OCR_SCALE = 200 / 72;
+/** A page with less text than this is treated as a scan, such as one holding only a page number. */
+const MIN_PAGE_TEXT = 16;
+/** Most a file may unpack to, so that a small archive cannot fill the memory. */
+const MAX_UNZIPPED_BYTES = 100 * 1024 * 1024;
+
+const require = createRequire(import.meta.url);
+
+/**
+ * Rejoins sentences that were only split to fit the width of the page, which
+ * would otherwise be quoted in halves. A line is joined to the next when that
+ * one goes on in lower case, or when it ends in a word no sentence ends with.
+ */
+export function reflow(text: string): string {
+  return text
+    .replace(/([a-z])-\n(?=[a-z])/g, '$1')
+    .replace(/([^\n.!?:;])\n(?=[a-z])/g, '$1 ')
+    .replace(/(,|\b(?:an?|the|of|to|in|on|for|and|or|is|was|are|were|by|with|at|from))\n(?=\S)/g, '$1 ');
+}
+
+/* ------------------------------------------------------------------ OCR */
+
+/** Starts Tesseract with the English data installed beside it, so nothing is fetched or cached. */
+async function startOcr(): Promise<OcrWorker> {
+  const data = path.dirname(require.resolve('@tesseract.js-data/eng/package.json'));
+  return createWorker('eng', 1, {
+    langPath: path.join(data, '4.0.0_best_int'),
+    cacheMethod: 'none',
+    gzip: true,
+    // Without a handler, tesseract.js throws outside any promise and ends the process.
+    errorHandler: () => undefined,
+  });
+}
+
+async function recognise(ocr: OcrWorker, image: Buffer): Promise<string> {
+  const { data } = await ocr.recognize(image);
+  return reflow(data.text.replace(/\n{2,}/g, '\n').trim());
+}
+
+async function readImage(data: Uint8Array): Promise<ConvertedText> {
+  const ocr = await startOcr();
+  try {
+    return { text: await recognise(ocr, Buffer.from(data)), source: 'scan' };
+  } catch {
+    throw new FileError('That image could not be read');
+  } finally {
+    await ocr.terminate();
+  }
+}
+
+/* ------------------------------------------------------------------ PDF */
+
+type PdfPage = Awaited<ReturnType<Awaited<ReturnType<typeof getDocument>['promise']>['getPage']>>;
+
+async function pageText(page: PdfPage): Promise<string> {
+  const { items } = await page.getTextContent();
+  return reflow(
+    items
+      .map((item) => ('str' in item ? `${item.str}${item.hasEOL ? '\n' : ''}` : ''))
+      .join('')
+      .replaceAll(PAGE_END, ' ')
+      .trim(),
+  );
+}
+
+async function renderPage(page: PdfPage): Promise<Buffer> {
+  const size = page.getViewport({ scale: 1 });
+  const scale = Math.min(OCR_SCALE, Math.sqrt(MAX_PAGE_PIXELS / (size.width * size.height)));
+  const viewport = page.getViewport({ scale });
+  const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+  await page.render({ canvas: canvas as unknown as HTMLCanvasElement, viewport }).promise;
+  return canvas.toBuffer('image/png');
+}
+
+async function readPdf(data: Uint8Array): Promise<ConvertedText> {
+  const assets = path.dirname(require.resolve('pdfjs-dist/package.json'));
+  const loading = getDocument({
+    // pdf.js takes ownership of the bytes it is given, and refuses a Node Buffer.
+    data: Uint8Array.from(data),
+    cMapUrl: `${assets}/cmaps/`,
+    standardFontDataUrl: `${assets}/standard_fonts/`,
+    wasmUrl: `${assets}/wasm/`,
+    iccUrl: `${assets}/iccs/`,
+    verbosity: 0,
+  });
+  let ocr: OcrWorker | undefined;
+  try {
+    const pdf = await loading.promise;
+    if (pdf.numPages > MAX_PDF_PAGES) {
+      throw new FileError(`A PDF can have at most ${MAX_PDF_PAGES} pages`);
+    }
+    const pages: string[] = [];
+    const scanned: number[] = [];
+    for (let number = 1; number <= pdf.numPages; number += 1) {
+      const page = await pdf.getPage(number);
+      const text = await pageText(page);
+      if (text.length < MIN_PAGE_TEXT) {
+        scanned.push(number);
+      }
+      pages.push(text);
+      page.cleanup();
+    }
+    if (scanned.length > MAX_OCR_PAGES) {
+      throw new FileError(
+        `${scanned.length} pages of that PDF have no text and would need OCR, which is limited to ${MAX_OCR_PAGES} pages. Split it into smaller files.`,
+      );
+    }
+    for (const number of scanned) {
+      ocr ??= await startOcr();
+      const page = await pdf.getPage(number);
+      const text = await recognise(ocr, await renderPage(page));
+      // The page's own few characters are kept when OCR finds nothing more.
+      pages[number - 1] = text || (pages[number - 1] as string);
+      page.cleanup();
+    }
+    return {
+      text: pages.some(Boolean) ? pages.map((text) => `${text}\n${PAGE_END}`).join('') : '',
+      source: scanned.length === pages.length ? 'scan' : 'pdf',
+    };
+  } catch (error) {
+    if (error instanceof FileError) {
+      throw error;
+    }
+    throw new FileError(
+      (error as Error).name === 'PasswordException'
+        ? 'That PDF is protected with a password. Save a copy without one and import that.'
+        : 'That PDF could not be read',
+    );
+  } finally {
+    await ocr?.terminate();
+    await loading.destroy();
+  }
+}
+
+/* --------------------------------------------------------------- Office */
+
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
+function decodeEntities(text: string): string {
+  return text.replace(/&(?:#x([0-9a-f]{1,6})|#(\d{1,7})|(\w{2,4}));/gi, (entity, hex, decimal, name) => {
+    if (name) {
+      return ENTITIES[name] ?? entity;
+    }
+    const code = hex ? Number.parseInt(hex, 16) : Number(decimal);
+    return code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+  });
+}
+
+interface XmlToken {
+  /** An element's name without its namespace, or `undefined` for text. */
+  name?: string;
+  kind: 'open' | 'close' | 'empty' | 'text';
+  /** The text, or the element's attributes as written. */
+  value: string;
+}
+
+/**
+ * Walks through XML once from start to end. Office files only need their
+ * elements in order, and never resolving declared entities or DTDs means an
+ * untrusted file cannot use them to expand or to reach other files.
+ */
+function* xmlTokens(xml: string): Generator<XmlToken> {
+  let cursor = 0;
+  while (cursor < xml.length) {
+    const open = xml.indexOf('<', cursor);
+    const textEnd = open < 0 ? xml.length : open;
+    if (textEnd > cursor) {
+      yield { kind: 'text', value: decodeEntities(xml.slice(cursor, textEnd)) };
+    }
+    const close = open < 0 ? -1 : xml.indexOf('>', open);
+    if (close < 0) {
+      return;
+    }
+    const tag = xml.slice(open + 1, close);
+    const name = /^\/?(?:[\w.-]+:)?([\w.-]+)/.exec(tag);
+    if (name) {
+      yield {
+        name: name[1],
+        kind: tag.startsWith('/') ? 'close' : tag.endsWith('/') ? 'empty' : 'open',
+        value: tag.slice(name[0].length),
+      };
+    }
+    cursor = close + 1;
+  }
+}
+
+function attribute(attributes: string, name: string): string | undefined {
+  const found = new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(attributes);
+  return found ? decodeEntities(found[1] as string) : undefined;
+}
+
+/**
+ * The paragraphs of a Word document or a slide, one per line. A table row
+ * becomes a single line, so that a value stays with the label beside it.
+ */
+function paragraphs(xml: string): string {
+  let text = '';
+  let inText = false;
+  let tables = 0;
+  for (const { name, kind, value } of xmlTokens(xml)) {
+    if (kind === 'text') {
+      text += inText ? value : '';
+    } else if (name === 't') {
+      inText = kind === 'open';
+    } else if (name === 'tbl') {
+      tables += kind === 'open' ? 1 : -1;
+    } else if (name === 'tab' || name === 'br' || name === 'cr') {
+      text += name === 'tab' || tables > 0 ? ' ' : '\n';
+    } else if (kind === 'close' && name === 'p') {
+      text += tables > 0 ? ' ' : '\n';
+    } else if (kind === 'close' && name === 'tc') {
+      text = `${text.trimEnd()}; `;
+    } else if (kind === 'close' && name === 'tr') {
+      text = `${text.replace(/[;\s]+$/, '')}\n`;
+    }
+  }
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
+/** Number formats that Excel has built in for dates and times. */
+const isBuiltInDate = (id: number): boolean => (id >= 14 && id <= 22) || (id >= 45 && id <= 47);
+
+/** Which cell styles of a workbook show their number as a date. */
+function dateStyles(xml: string): boolean[] {
+  const custom = new Map<number, boolean>();
+  const styles: boolean[] = [];
+  let inCellStyles = false;
+  for (const { name, kind, value } of xmlTokens(xml)) {
+    if (name === 'numFmt') {
+      const code = (attribute(value, 'formatCode') ?? '').replace(/"[^"]*"|\[[^\]]*\]|\\./g, '');
+      custom.set(Number(attribute(value, 'numFmtId')), /[ymdh]/i.test(code));
+    } else if (name === 'cellXfs') {
+      inCellStyles = kind === 'open';
+    } else if (name === 'xf' && kind !== 'close' && inCellStyles) {
+      const id = Number(attribute(value, 'numFmtId'));
+      styles.push(custom.get(id) ?? isBuiltInDate(id));
+    }
+  }
+  return styles;
+}
+
+/** Excel counts days from 1899-12-30, or from 1904-01-01 in some older Mac workbooks. */
+function excelDate(serial: number, from1904: boolean): string {
+  const date = new Date(Math.round((serial - (from1904 ? 24107 : 25569)) * 86_400_000));
+  if (Number.isNaN(date.getTime())) {
+    return String(serial);
+  }
+  const iso = date.toISOString();
+  return iso.endsWith('T00:00:00.000Z') ? iso.slice(0, 10) : iso.slice(0, 16).replace('T', ' ');
+}
+
+function sharedStrings(xml: string): string[] {
+  const strings: string[] = [];
+  let current = '';
+  let inText = false;
+  for (const { name, kind, value } of xmlTokens(xml)) {
+    if (kind === 'text') {
+      current += inText ? value : '';
+    } else if (name === 't') {
+      inText = kind === 'open';
+    } else if (name === 'si' && kind !== 'open') {
+      strings.push(current);
+      current = '';
+    }
+  }
+  return strings;
+}
+
+/** The column of a cell reference such as `AB12`, counted from 0. */
+function columnOf(reference: string): number {
+  const letters = /^[A-Z]{1,3}/.exec(reference)?.[0] ?? 'A';
+  return [...letters].reduce((sum, letter) => sum * 26 + letter.charCodeAt(0) - 64, 0) - 1;
+}
+
+function sheetRows(xml: string, strings: string[], dates: boolean[], from1904: boolean): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = { column: 0, type: '', date: false };
+  let current = '';
+  let inValue = false;
+  for (const { name, kind, value } of xmlTokens(xml)) {
+    if (kind === 'text') {
+      current += inValue ? value : '';
+    } else if (name === 'v' || name === 't') {
+      inValue = kind === 'open';
+    } else if (name === 'c' && kind === 'open') {
+      cell = {
+        column: columnOf(attribute(value, 'r') ?? ''),
+        type: attribute(value, 't') ?? '',
+        date: dates[Number(attribute(value, 's') ?? 0)] ?? false,
+      };
+      current = '';
+    } else if (name === 'c' && kind === 'close') {
+      if (cell.type === 's') {
+        current = strings[Number(current)] ?? '';
+      } else if (cell.type === 'b') {
+        current = current === '1' ? 'yes' : 'no';
+      } else if (cell.type === '' && cell.date && current !== '') {
+        current = excelDate(Number(current), from1904);
+      }
+      row[cell.column] = current;
+    } else if (name === 'row' && kind === 'close') {
+      rows.push(Array.from(row, (text) => text ?? ''));
+      row = [];
+    }
+  }
+  return rows;
+}
+
+/** Orders `slide2.xml` before `slide10.xml`. */
+function byNumber(a: string, b: string): number {
+  return Number(/(\d+)\.xml$/.exec(a)?.[1]) - Number(/(\d+)\.xml$/.exec(b)?.[1]);
+}
+
+function readWorkbook(xml: (name: string) => string, sheets: string[]): string {
+  const strings = sharedStrings(xml('xl/sharedStrings.xml'));
+  const dates = dateStyles(xml('xl/styles.xml'));
+  const workbook = xml('xl/workbook.xml');
+  const from1904 = /<(?:\w+:)?workbookPr\b[^>]*\bdate1904="(?:1|true)"/.test(workbook);
+  const targets = new Map<string, string>();
+  for (const { name, value } of xmlTokens(xml('xl/_rels/workbook.xml.rels'))) {
+    if (name === 'Relationship') {
+      targets.set(`xl/${(attribute(value, 'Target') ?? '').replace(/^\/?xl\//, '')}`, attribute(value, 'Id') ?? '');
+    }
+  }
+  const names = new Map<string, string>();
+  for (const { name, value } of xmlTokens(workbook)) {
+    if (name === 'sheet') {
+      names.set(attribute(value, 'r:id') ?? '', attribute(value, 'name') ?? '');
+    }
+  }
+  return sheets
+    .map((file, index) => {
+      const rows = rowsToText(sheetRows(xml(file), strings, dates, from1904));
+      const title = names.get(targets.get(file) ?? '') || String(index + 1);
+      return rows && `Sheet ${title}\n${rows}`;
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+/** The parts of an Office file that hold its text. */
+const OFFICE_PART =
+  /^(?:word\/(?:document|footnotes|endnotes)|ppt\/(?:slides\/slide|notesSlides\/notesSlide)\d+|xl\/(?:workbook|sharedStrings|styles|worksheets\/sheet\d+))\.xml$|^xl\/_rels\/workbook\.xml\.rels$/;
+
+function readOffice(data: Uint8Array): ConvertedText {
+  let unzipped = 0;
+  let files: Record<string, Uint8Array>;
+  try {
+    files = unzipSync(data, {
+      filter: ({ name, originalSize }) => {
+        if (!OFFICE_PART.test(name)) {
+          return false;
+        }
+        unzipped += originalSize;
+        if (unzipped > MAX_UNZIPPED_BYTES) {
+          throw new FileError('That file is too large once it is unpacked');
+        }
+        return true;
+      },
+    });
+  } catch (error) {
+    throw error instanceof FileError ? error : new FileError('That file could not be read');
+  }
+  const xml = (name: string): string => (files[name] ? strFromU8(files[name]) : '');
+  const parts = (prefix: string): string[] =>
+    Object.keys(files).filter((name) => name.startsWith(prefix)).sort(byNumber);
+  if (files['word/document.xml']) {
+    const text = ['document', 'footnotes', 'endnotes'].map((part) => paragraphs(xml(`word/${part}.xml`)));
+    return { text: text.filter(Boolean).join('\n'), source: 'docx' };
+  }
+  const slides = parts('ppt/slides/');
+  if (slides.length > 0) {
+    const text = slides.map((name, index) => `Slide ${index + 1}\n${paragraphs(xml(name))}`);
+    const notes = parts('ppt/notesSlides/').map((name) => paragraphs(xml(name)));
+    return { text: [...text, ...notes].filter(Boolean).join('\n'), source: 'pptx' };
+  }
+  const sheets = parts('xl/worksheets/');
+  if (sheets.length > 0) {
+    return { text: readWorkbook(xml, sheets), source: 'xlsx' };
+  }
+  throw new FileError('That archive is not a Word, PowerPoint or Excel file');
+}
+
+/** Reads a file whose first bytes {@link fileKind} recognises. */
+export async function extractText(data: Uint8Array): Promise<ConvertedText> {
+  const kind = fileKind(data);
+  let converted: ConvertedText;
+  if (kind === 'pdf') {
+    converted = await readPdf(data);
+  } else if (kind === 'image') {
+    converted = await readImage(data);
+  } else if (kind === 'zip') {
+    converted = readOffice(data);
+  } else {
+    throw new FileError(
+      'Older .doc, .xls and .ppt files cannot be read. Save the file as .docx, .xlsx, .pptx or PDF and import that.',
+    );
+  }
+  if (converted.text.trim() === '') {
+    throw new FileError('No text could be found in that file');
+  }
+  return converted;
+}

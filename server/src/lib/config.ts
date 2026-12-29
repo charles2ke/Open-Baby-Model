@@ -30,8 +30,16 @@ export interface AppConfig {
   masterKey: Buffer;
   /** True when the server runs behind HTTPS and must set `Secure` cookies. */
   secureCookies: boolean;
-  /** Maximum accepted upload size in bytes. */
+  /** Maximum accepted size in bytes of a text upload, and of the text read from any other file. */
   maxUploadBytes: number;
+  /** Maximum accepted size in bytes of a PDF, Office file or image. */
+  maxFileBytes: number;
+  /** How long reading the text of one PDF, Office file or image may take. */
+  extractTimeoutMs: number;
+  /** Most a backup may hold, in bytes, before it is compressed. */
+  maxBackupBytes: number;
+  /** The address people open the portal at, which passkeys are bound to; taken from each request when unset. */
+  publicOrigin?: string;
   /** Session lifetime in milliseconds. */
   sessionTtlMs: number;
   /** Most words a language model may learn from, which bounds how long training blocks the server. */
@@ -42,6 +50,9 @@ export interface AppConfig {
 
 export const MASTER_KEY_BYTES = 32;
 const DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_FILE_BYTES = 20 * 1024 * 1024;
+const DEFAULT_EXTRACT_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_BACKUP_BYTES = 200 * 1024 * 1024;
 const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_MAX_TRAINING_WORDS = 100_000;
 /** The global cross-region inference profile of Ergo on Amazon Bedrock. */
@@ -128,6 +139,19 @@ function readErgo(env: NodeJS.ProcessEnv): ErgoConfig | undefined {
   };
 }
 
+/** Reads `PUBLIC_ORIGIN`, such as `https://vault.example.com`. */
+function readPublicOrigin(value: string | undefined): string | undefined {
+  const origin = value?.trim();
+  if (!origin) {
+    return undefined;
+  }
+  const url = URL.canParse(origin) ? new URL(origin) : undefined;
+  if (!url || !/^https?:$/.test(url.protocol) || url.href !== `${url.origin}/`) {
+    throw new Error('PUBLIC_ORIGIN must be an http or https address without a path, such as https://vault.example.com');
+  }
+  return url.origin;
+}
+
 function readMasterKey(env: NodeJS.ProcessEnv, dataDir: string, isProduction: boolean): Buffer {
   const fromEnv = env.MASTER_KEY;
   if (fromEnv) {
@@ -171,8 +195,9 @@ export function readListenOptions(env: NodeJS.ProcessEnv = process.env): ListenO
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const isProduction = env.NODE_ENV === 'production';
-  // Read first, so a mistake in the Ergo settings stops the server before it touches the disk.
+  // Read first, so a mistake in these settings stops the server before it touches the disk.
   const ergo = readErgo(env);
+  const publicOrigin = readPublicOrigin(env.PUBLIC_ORIGIN);
   const dataDir = path.resolve(env.DATA_DIR ?? path.join(process.cwd(), 'data'));
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   return {
@@ -183,8 +208,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     masterKey: readMasterKey(env, dataDir, isProduction),
     secureCookies: isProduction,
     maxUploadBytes: positiveNumberOrDefault(env.MAX_UPLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES),
+    maxFileBytes: positiveNumberOrDefault(env.MAX_FILE_BYTES, DEFAULT_MAX_FILE_BYTES),
+    extractTimeoutMs: positiveNumberOrDefault(env.EXTRACT_TIMEOUT_MS, DEFAULT_EXTRACT_TIMEOUT_MS),
+    maxBackupBytes: positiveNumberOrDefault(env.MAX_BACKUP_BYTES, DEFAULT_MAX_BACKUP_BYTES),
     sessionTtlMs: positiveNumberOrDefault(env.SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS),
     maxTrainingWords: positiveNumberOrDefault(env.MAX_TRAINING_WORDS, DEFAULT_MAX_TRAINING_WORDS),
+    ...(publicOrigin ? { publicOrigin } : {}),
     ...(ergo ? { ergo } : {}),
   };
 }

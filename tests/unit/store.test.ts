@@ -76,7 +76,7 @@ describe('store', () => {
     const other = store.createUser('other@example.com', 'another-long-password');
     const doc = store.addDocument(owner, 'Payslip', 'finance', 'Net pay 4200 EUR per month.');
     expect(store.deleteDocument(other, doc.id)).toBeUndefined();
-    expect(store.deleteDocument(owner, doc.id)).toEqual({ clearedModels: 0 });
+    expect(store.deleteDocument(owner, doc.id)).toEqual({ clearedModels: 0, deletedNotes: 0 });
     expect(store.deleteDocument(owner, doc.id)).toBeUndefined();
     expect(store.chunksForUser(owner)).toHaveLength(0);
   });
@@ -255,7 +255,7 @@ describe('models', () => {
     const health = store.createModel(owner.id, 'Health', ['health'], 2);
     [money, everything, health].forEach(({ id }) => store.trainModel(owner, id, 1000));
 
-    expect(store.deleteDocument(owner, payslip.id)).toEqual({ clearedModels: 2 });
+    expect(store.deleteDocument(owner, payslip.id)).toEqual({ clearedModels: 2, deletedNotes: 0 });
     for (const { id } of [money, everything]) {
       expect(store.getModel(owner.id, id)).toMatchObject({
         status: 'untrained',

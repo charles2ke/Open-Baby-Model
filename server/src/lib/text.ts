@@ -223,6 +223,26 @@ export function chunkText(text: string, maxChars = 600): string[] {
   return chunks;
 }
 
+/** One section of a document, with the page it is on when the document has pages. */
+export interface Section {
+  text: string;
+  page?: number;
+}
+
+/**
+ * Splits a document into the sections that are stored, ranked and cited. A
+ * form feed ends each page of a document read from a PDF; a section never
+ * runs over it, so that a citation can name the one page it quotes.
+ */
+export function sectionsOf(text: string): Section[] {
+  if (!text.includes('\f')) {
+    return chunkText(text).map((section) => ({ text: section }));
+  }
+  return text
+    .split('\f')
+    .flatMap((page, index) => chunkText(page).map((section) => ({ text: section, page: index + 1 })));
+}
+
 /** Marker left behind wherever instruction-like content has been removed. */
 export const REDACTED = '[redacted: instruction-like content]';
 

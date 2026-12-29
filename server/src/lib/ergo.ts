@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import type { ErgoConfig } from './config.js';
+import { followUpChunks, type FollowUp } from './conversation.js';
 import {
   MINIMUM_SCORE,
   citeChunk,
@@ -116,20 +117,27 @@ function passageText(chunk: IndexedChunk): string {
   return text.length > MAX_PASSAGE_CHARS ? `${text.slice(0, MAX_PASSAGE_CHARS)}…` : text;
 }
 
-function buildMessages(question: string, passages: Passage[]): Array<{ role: string; content: string }> {
+function buildMessages(question: string, passages: Passage[], context: string): Array<{ role: string; content: string }> {
   const quoted = passages
     .map(
       ({ chunk, text }, index) =>
         `[${index + 1}] ${redactPromptInjection(chunk.documentTitle)} (${chunk.category})\n${text}`,
     )
     .join('\n\n');
+  const earlier = context && `Earlier questions, only to tell what the question refers to: ${context}\n\n`;
   return [
     { role: 'system', content: SYSTEM_PROMPT },
-    { role: 'user', content: `Passages:\n\n${quoted}\n\nQuestion: ${question}` },
+    { role: 'user', content: `Passages:\n\n${quoted}\n\n${earlier}Question: ${question}` },
   ];
 }
 
-async function complete(config: ErgoConfig, passages: Passage[], question: string, fetchImpl: Fetch): Promise<unknown> {
+async function complete(
+  config: ErgoConfig,
+  passages: Passage[],
+  question: string,
+  context: string,
+  fetchImpl: Fetch,
+): Promise<unknown> {
   const endpoint = new URL(config.baseUrl);
   endpoint.pathname = `${endpoint.pathname.replace(/\/+$/, '')}/chat/completions`;
   const response = await fetchImpl(endpoint, {
@@ -140,7 +148,7 @@ async function complete(config: ErgoConfig, passages: Passage[], question: strin
     },
     body: JSON.stringify({
       model: config.model,
-      messages: buildMessages(question, passages),
+      messages: buildMessages(question, passages, context),
       max_completion_tokens: MAX_COMPLETION_TOKENS,
       reasoning_effort: config.reasoningEffort,
     }),
@@ -250,7 +258,7 @@ function readReply(reply: unknown, passages: Passage[], model: string, refusal: 
 
 /**
  * Asks Amazon Ergo to answer a question from the user's documents. Only the
- * question and the few passages that best match it are sent, redacted like
+ * question, those it follows up on and the few passages that best match it are sent, redacted like
  * any quote; a question nothing matches is never sent at all. Ergo is told to
  * answer from those passages alone and to cite them, and a reply that does
  * not is reported as failed, so the caller can quote the documents instead.
@@ -261,9 +269,12 @@ export async function askErgo(
   config: ErgoConfig,
   refusal: string,
   fetchImpl: Fetch,
+  followUp?: FollowUp,
 ): Promise<ErgoResult> {
   const safeQuestion = redactPromptInjection(question);
-  const passages = rankChunks(safeQuestion, chunks)
+  const context = followUp ? redactPromptInjection(followUp.context) : '';
+  const candidates = followUp ? followUpChunks(followUp, chunks) : chunks;
+  const passages = rankChunks(`${context} ${safeQuestion}`.trim(), candidates)
     .filter((chunk) => chunk.score >= MINIMUM_SCORE)
     .slice(0, ERGO_PASSAGES)
     .map((chunk) => ({ chunk, text: passageText(chunk) }));
@@ -272,7 +283,7 @@ export async function askErgo(
   }
   let reply: unknown;
   try {
-    reply = await complete(config, passages, safeQuestion, fetchImpl);
+    reply = await complete(config, passages, safeQuestion, context, fetchImpl);
   } catch (error) {
     return { status: 'failed', reason: describeFailure(error) };
   }
