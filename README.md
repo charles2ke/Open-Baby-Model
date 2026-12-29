@@ -45,7 +45,8 @@ documents that best match it, and must cite them.
 
 ## Quick start
 
-Requirements: Node.js 20 or newer (CI runs on Node 22) and npm.
+Requirements: Node.js 22.13 or newer in the 22.x series, 24.x, or 26 or newer
+(CI runs on Node 22), and npm.
 
 ```bash
 git clone https://github.com/charles2ke/baby-model.git

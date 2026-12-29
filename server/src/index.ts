@@ -11,7 +11,7 @@ const server = http.createServer(app);
 server.listen({ port, host }, () => {
   log('info', 'server.listening', { host: host ?? 'localhost', port });
   if (config.ergo) {
-    log('info', 'ergo.enabled', { model: config.ergo.model });
+    log('info', 'ergo.enabled', { model: config.ergo.model, host: new URL(config.ergo.baseUrl).host });
   }
 });
 
