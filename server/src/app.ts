@@ -472,7 +472,7 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
         `${JSON.stringify({
           timestamp: new Date().toISOString(),
           level: 'warn',
-          event: 'ergo_fallback',
+          event: 'ergo.fallback',
           reason: result.reason,
         })}\n`,
       );

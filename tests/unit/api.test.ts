@@ -960,7 +960,7 @@ describe('api', () => {
         expect(quoted.body.citations[0].number).toBeUndefined();
         expect(JSON.parse(String(stderr.mock.calls[0][0]))).toMatchObject({
           level: 'warn',
-          event: 'ergo_fallback',
+          event: 'ergo.fallback',
           reason: 'HTTP 503',
         });
       } finally {

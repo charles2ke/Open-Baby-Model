@@ -13,6 +13,6 @@ Notable changes to this project are recorded here. Versions follow
   unexpected-error logs to structured JSON; update log parsers accordingly.
   Records include `timestamp`, `level` and `event`; event names are
   `server.listening`, `ergo.enabled`, `server.shutdown`,
-  `server.shutdown_timeout`, `ergo_fallback` and `request.unexpected_error`.
+  `server.shutdown_timeout`, `ergo.fallback` and `request.unexpected_error`.
 - Accept text fields at their configured maximum size consistently in the
   server and browser demo.
