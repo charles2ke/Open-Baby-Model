@@ -651,8 +651,9 @@ docker run -d --name baby-model -p 127.0.0.1:3000:3000 \
   the database can be read and `503 {"status":"unavailable"}` when it cannot.
   The image's `HEALTHCHECK` uses it.
 - **Shutdown** — on `SIGTERM` or `SIGINT` the server stops accepting
-  connections, lets requests in flight finish for up to 10 seconds, then
-  closes the database and exits.
+  connections and lets requests in flight finish. If they finish within 10
+  seconds, it closes the database and exits; otherwise it logs a timeout and
+  exits with code 1.
 - **Errors** — an unexpected error is written to standard error and answered
   with `500 {"error":"Something went wrong"}`, without its details.
 - **Backups** — for file-based backups, stop the server cleanly before copying

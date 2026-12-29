@@ -3,15 +3,16 @@
 This project is a self-hosted, single-instance Node.js application backed by
 SQLite. The operator owns deployment, infrastructure and data handling. This
 checklist records the repository's controls and the limits that do not apply
-to a centrally operated SaaS service.
+to a centrally operated SaaS service. Statuses describe controls, not a
+certification of a deployment or proof that a particular CI run passed.
 
 | Area | Status | Evidence or scope |
 | --- | --- | --- |
 | Dependencies and known vulnerabilities | Done | Exact direct dependency versions and `package-lock.json`; weekly Dependabot; pull-request CI runs `npm audit --audit-level=high`. |
-| CI build, lint and tests | Done | Pull requests run lint, typecheck, unit/API tests with 100% coverage thresholds, end-to-end tests, production startup and Docker smoke tests. |
+| CI build, lint and tests | Configured | Pull requests run lint, typecheck, unit/API tests, end-to-end tests, production startup and Docker smoke tests. The 100% coverage thresholds exclude `server/src/index.ts`; startup behavior is tested separately. CI runs on Linux with Node 22. |
 | Secrets | Done for application configuration; history review not asserted | Production keys are provided through environment variables/secret managers and are not defaults in source. Changed files were scanned before commit; a complete historical secret scan is outside this repository change. |
 | Authentication, authorization and input validation | Reviewed | Authentication, CSRF, per-account authorization, request schemas and rate limits are documented in [SECURITY.md](SECURITY.md). The registration response's account-existence signal remains a documented residual risk. |
-| Code scanning | Enabled by repository security configuration | GitHub CodeQL runs for pull requests. |
+| Code scanning | Repository setting not verified here | No CodeQL workflow is defined in this checkout; verify the repository's security configuration and pull-request scan results separately. |
 | Secret scanning and full history scan | Not verified here | The platform did not grant access to repository secret-scanning settings or alerts. Modified files were scanned before commit; this does not establish that all history is clear. |
 | Health and structured logs | Done | `/api/health` checks database availability; application startup, shutdown, fallback and unexpected-error events are JSON logs. |
 | Metrics and external error tracking | N/A | No telemetry or third-party error processor is enabled by design; the application may contain sensitive personal documents. Operators can monitor process/container health locally. |
