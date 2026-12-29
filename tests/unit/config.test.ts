@@ -67,6 +67,30 @@ describe('config', () => {
     expect(config.maxTrainingWords).toBe(100_000);
   });
 
+  it('reads the limits for files and backups, and the public origin', () => {
+    const MASTER_KEY = 'e'.repeat(MASTER_KEY_BYTES * 2);
+    const defaults = loadConfig({ DATA_DIR: tempDir(), MASTER_KEY, PUBLIC_ORIGIN: ' ' });
+    expect(defaults).toMatchObject({
+      maxFileBytes: 20 * 1024 * 1024,
+      extractTimeoutMs: 120_000,
+      maxBackupBytes: 200 * 1024 * 1024,
+    });
+    expect(defaults).not.toHaveProperty('publicOrigin');
+    expect(
+      loadConfig({
+        DATA_DIR: tempDir(),
+        MASTER_KEY,
+        MAX_FILE_BYTES: '1',
+        EXTRACT_TIMEOUT_MS: '2',
+        MAX_BACKUP_BYTES: '3',
+        PUBLIC_ORIGIN: 'https://Vault.example/',
+      }),
+    ).toMatchObject({ maxFileBytes: 1, extractTimeoutMs: 2, maxBackupBytes: 3, publicOrigin: 'https://vault.example' });
+    for (const origin of ['vault.example', 'ftp://vault.example', 'https://vault.example/portal', 'https://a@vault.example']) {
+      expect(() => loadConfig({ DATA_DIR: tempDir(), MASTER_KEY, PUBLIC_ORIGIN: origin })).toThrow(/^PUBLIC_ORIGIN must be/);
+    }
+  });
+
   it('falls back to a data directory inside the working directory', () => {
     const cwd = process.cwd();
     const dir = tempDir();

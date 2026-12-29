@@ -21,6 +21,9 @@ export interface SearchResults {
 
 export const MAX_RESULTS = 50;
 
+/** Stands in an excerpt for sentences left out between two that matched. */
+const SKIPPED = ' [...] ';
+
 const WORD = /[\p{L}\p{N}]+/gu;
 
 function normaliseWord(word: string): string {
@@ -56,11 +59,20 @@ export function searchChunks(query: string, chunks: IndexedChunk[]): SearchResul
       continue;
     }
     // Neighbouring chunks repeat a sentence, which is only listed once.
-    const sentences = splitSentences(text)
-      .filter((sentence) => findMatches(sentence, words).matches.length > 0)
-      .filter((sentence) => !seen.has(`${chunk.documentId} ${sentence}`));
-    sentences.forEach((sentence) => seen.add(`${chunk.documentId} ${sentence}`));
-    const excerpt = redactPromptInjection(sentences.join(' '));
+    let quoted = '';
+    let previous = -1;
+    splitSentences(text).forEach((sentence, index) => {
+      const key = `${chunk.documentId} ${sentence}`;
+      if (seen.has(key) || findMatches(sentence, words).matches.length === 0) {
+        return;
+      }
+      seen.add(key);
+      // A gap is marked, so that sentences apart do not read as if one followed the other.
+      const separator = previous === index - 1 ? ' ' : SKIPPED;
+      quoted += quoted === '' ? sentence : `${separator}${sentence}`;
+      previous = index;
+    });
+    const excerpt = redactPromptInjection(quoted);
     const { matches } = findMatches(excerpt, words);
     if (matches.length > 0) {
       results.push({

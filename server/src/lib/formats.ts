@@ -67,17 +67,19 @@ function convertCsv(text: string): string | undefined {
 /**
  * Removes Markdown's markup and keeps its words. Links keep their text only,
  * which is also what answers would show: they never quote a link's target.
+ * Matches are bounded, so that no line can take long to read.
  */
 function convertMarkdown(text: string): string {
   return text
-    .replace(/^\s*(?:```|~~~).*$/gm, '')
-    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
-    .replace(/^\s*>\s?/gm, '')
-    .replace(/^\s*[-*+]\s+(?:\[[ xX]\]\s+)?/gm, '')
-    .replace(/^[\s|:-]*-{3,}[\s|:-]*$/gm, '')
-    .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
-    .replace(/(\*\*|__|`)(?=\S)([^\n]*?\S)\1/g, '$2')
-    .replace(/^\s*\|(.*)\|\s*$/gm, (_row, cells: string) =>
+    .replace(/\r\n/g, '\n')
+    .replace(/^[ \t]*(?:```|~~~).*$/gm, '')
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]*>[ \t]?/gm, '')
+    .replace(/^[ \t]*[-*+][ \t]+(?:\[[ xX]\][ \t]+)?/gm, '')
+    .replace(/^[ \t|:-]+$/gm, (line) => (line.includes('---') ? '' : line))
+    .replace(/!?\[([^\]\n]{0,500})\]\([^)\n]{0,2000}\)/g, '$1')
+    .replace(/(\*\*|__|`)(?=\S)([^\n]{0,1000}?\S)\1/g, '$2')
+    .replace(/^[ \t]*\|(.*)\|[ \t]*$/gm, (_row, cells: string) =>
       cells.split('|').map((cell) => cell.trim()).filter(Boolean).join('; '),
     );
 }
@@ -89,7 +91,7 @@ function convertTranscript(text: string): string {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => !/^\d+$/.test(line) && !line.includes('-->'))
-    .map((line) => line.replace(/<v(?:\.[^\s>]*)?\s+([^>]*)>/g, '$1: ').replace(/<[^>]*>/g, ''))
+    .map((line) => line.replace(/<v(?:\.[^\s>]{0,100})?\s([^>]{1,200})>/g, '$1: ').replace(/<[^>]{0,200}>/g, ''))
     .filter((line) => line !== '')
     .join('\n');
 }

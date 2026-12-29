@@ -258,10 +258,11 @@ function readReply(reply: unknown, passages: Passage[], model: string, refusal: 
 
 /**
  * Asks Amazon Ergo to answer a question from the user's documents. Only the
- * question, those it follows up on and the few passages that best match it are sent, redacted like
- * any quote; a question nothing matches is never sent at all. Ergo is told to
- * answer from those passages alone and to cite them, and a reply that does
- * not is reported as failed, so the caller can quote the documents instead.
+ * question, those it follows up on and the few passages that best match it
+ * are sent, redacted like any quote; a question nothing matches is never sent
+ * at all. Ergo is told to answer from those passages alone and to cite them,
+ * and a reply that does not is reported as failed, so the caller can quote
+ * the documents instead.
  */
 export async function askErgo(
   question: string,

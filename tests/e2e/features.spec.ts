@@ -1,0 +1,323 @@
+import { expect, test, type Page } from '@playwright/test';
+
+import { totpCode } from '../../server/src/lib/totp.js';
+import { sampleDocx, sampleImage, samplePdf } from '../sample-files.js';
+
+const SHOTS = 'docs/screenshots';
+const PASSWORD = 'correct-horse-battery-staple';
+const PASSPHRASE = 'a long backup passphrase';
+const E2E_PORT = Number(process.env.E2E_PORT ?? 4173);
+/** Browsers allow passkeys on localhost but not on an IP address. */
+const LOCALHOST = `http://localhost:${E2E_PORT}/`;
+const ERGO_PORTAL = `http://127.0.0.1:${E2E_PORT + 2}/`;
+const DEMO = `http://127.0.0.1:${E2E_PORT + 3}/Open-Baby-Model/`;
+
+function uniqueEmail(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1e6)}@example.com`;
+}
+
+async function signUp(page: Page, email: string, url = '/'): Promise<void> {
+  await page.goto(url);
+  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Create account' }).click();
+  await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
+}
+
+async function openTab(page: Page, name: string): Promise<void> {
+  await page.locator('#tabbar').getByRole('link', { name }).click();
+}
+
+/** Stores a document, pasted as text or uploaded as a file. */
+async function add(page: Page, title: string, category: string, content: string | { name: string; data: Buffer }): Promise<void> {
+  await openTab(page, 'Add');
+  await page.locator('#title').fill(title);
+  await page.locator('#category').selectOption(category);
+  if (typeof content === 'string') {
+    await page.locator('#content').fill(content);
+  } else {
+    await page.locator('#file').setInputFiles({ name: content.name, mimeType: 'application/octet-stream', buffer: content.data });
+  }
+  await page.locator('#save-button').click();
+  await expect(page.locator('#document-list').getByRole('link', { name: title, exact: true })).toBeVisible({ timeout: 45_000 });
+}
+
+async function ask(page: Page, question: string): Promise<void> {
+  await openTab(page, 'Ask');
+  await page.locator('#question').fill(question);
+  await page.locator('#ask-button').click();
+  // The button says so while the question is being answered.
+  await expect(page.locator('#ask-button')).toHaveText('Ask');
+}
+
+async function shot(page: Page, name: string): Promise<void> {
+  await page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true, animations: 'disabled' });
+}
+
+test('a PDF, a Word document and a scan are read here, and answers cite their page', async ({ page }) => {
+  await signUp(page, uniqueEmail('files'));
+  await add(page, 'Home insurance', 'finance', {
+    name: 'policy.pdf',
+    data: samplePdf([
+      ['Home insurance policy for Ada.', 'The premium is reviewed yearly.'],
+      ['The premium is reviewed yearly.', 'The excess for water damage is 350 EUR.'],
+    ]),
+  });
+  await add(page, 'Contract', 'professional', {
+    name: 'contract.docx',
+    data: sampleDocx(['The notice period is three months.'], [['Benefit', 'Days'], ['Annual leave', '27']]),
+  });
+  await add(page, 'Vaccination card', 'health', {
+    name: 'scan.png',
+    data: sampleImage(['Vaccination certificate', 'The tetanus booster was given on 4 May 2023.']),
+  });
+  await expect(page.locator('#document-list')).toContainText('read from a scan');
+
+  await ask(page, 'What is the excess for water damage?');
+  await expect(page.locator('#answer')).toContainText('350 EUR');
+  await expect(page.locator('#answer .citations')).toContainText('page 2');
+  await shot(page, '22-answer-from-pdf-page');
+  await page.locator('#answer .citations a').first().click();
+  await expect(page.locator('#reader-content .page-break').first()).toHaveText('Page 2');
+  // What the second page quotes is marked there, not where page 1 says the same.
+  const marks = page.locator('#reader-content mark');
+  await expect(marks.filter({ hasText: '350 EUR' })).toBeVisible();
+  expect(
+    await marks.first().evaluate((mark) => {
+      const line = document.querySelector('#reader-content .page-break') as Element;
+      return Boolean(line.compareDocumentPosition(mark) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }),
+  ).toBe(true);
+
+  await ask(page, 'When was the tetanus booster given?');
+  await expect(page.locator('#answer')).toContainText('4 May 2023');
+  await ask(page, 'How long is the notice period?');
+  await expect(page.locator('#answer')).toContainText('three months');
+
+  await openTab(page, 'Add');
+  await page.locator('#title').fill('Archive');
+  await page.locator('#file').setInputFiles({ name: 'x.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([0, 159, 146, 150]) });
+  await page.locator('#save-button').click();
+  await expect(page.locator('#status')).toHaveClass(/error/);
+});
+
+test('questions keep to the documents chosen, follow each other up, and are kept as notes', async ({ page }) => {
+  await signUp(page, uniqueEmail('scope'));
+  await add(page, 'Mortgage', 'finance', 'The mortgage rate is 3.1 percent.\nThe mortgage ends in March 2041.');
+  await add(page, 'Car loan', 'finance', 'The car loan rate is 6.4 percent.');
+
+  await ask(page, 'What is the rate of the mortgage?');
+  await expect(page.locator('#answer')).toContainText('3.1 percent');
+  await ask(page, 'And when does it end?');
+  await expect(page.locator('#answer')).toContainText('March 2041');
+  await expect(page.locator('#answer')).toContainText('Read as a follow-up to: What is the rate of the mortgage?');
+  await expect(page.locator('#earlier-list summary')).toHaveText(['What is the rate of the mortgage?']);
+
+  await page.locator('#ask-scope-summary').click();
+  await page.locator('#ask-scope').getByLabel('Car loan').check();
+  await expect(page.locator('#ask-scope-summary')).toHaveText('Answering only from Car loan');
+  await shot(page, '23-follow-up-and-scope');
+  await ask(page, 'What is the rate of the mortgage?');
+  await expect(page.locator('#answer')).not.toContainText('3.1 percent');
+  await expect(page.locator('#answer .citations').filter({ hasText: 'Mortgage' })).toHaveCount(0);
+  await ask(page, 'When does the mortgage end?');
+  await expect(page.locator('#answer')).toContainText('No grounded answer');
+  await expect(page.locator('#save-note-button')).toBeHidden();
+  await page.locator('#ask-scope-clear').click();
+
+  await page.locator('#new-conversation-button').click();
+  await expect(page.locator('#answer')).toBeHidden();
+  await expect(page.locator('#earlier')).toBeHidden();
+  await ask(page, 'When does the mortgage end?');
+  await page.locator('#save-note-button').click();
+  await expect(page.locator('#status')).toHaveText('Saved to your notes.');
+
+  await page.getByRole('link', { name: 'Saved notes and briefings' }).click();
+  await expect(page.locator('#note-list')).toContainText('March 2041');
+  await page.locator('#note-title').fill('Borrowing');
+  await page.locator('#note-questions').fill('What is the rate of the mortgage?\nWho won the 1998 world cup?');
+  await page.locator('#create-note-button').click();
+  await expect(page.locator('#note-list > li')).toHaveCount(2);
+  const briefing = page.locator('#note-list > li').first();
+  await expect(briefing).toContainText('3.1 percent');
+  await expect(briefing.locator('.citations')).toContainText('Mortgage');
+  await shot(page, '24-notes');
+
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: 'Delete note Borrowing' }).click();
+  await expect(page.locator('#note-list > li')).toHaveCount(1);
+  await openTab(page, 'Documents');
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: 'Delete Mortgage' }).click();
+  await expect(page.locator('#status')).toContainText('1 note that quoted it was deleted.');
+});
+
+test('finds words inside documents, lists dates to act on and points out repeats', async ({ page }) => {
+  await signUp(page, uniqueEmail('search'));
+  const statement = 'The boiler was serviced in spring. The engineer found no leaks.\nThe boiler warranty expires on 31 March 2099.';
+  await add(page, 'Boiler', 'other', statement);
+  await add(page, 'Passport', 'other', 'The passport expired on 2 May 2020. <b>Not markup</b> boiler.');
+  await add(page, 'Boiler, June', 'other', `${statement}\nA new valve was fitted.`);
+  await expect(page.locator('#status')).toContainText('It repeats most of “Boiler”');
+
+  await page.getByRole('link', { name: 'Search inside documents' }).click();
+  await page.locator('#search-query').fill('service boilers');
+  await page.locator('#search-button').click();
+  await expect(page.locator('#search-summary')).toHaveText('Found 2 passages.');
+  await expect(page.locator('#search-results mark').first()).toHaveText('boiler');
+  await expect(page.locator('#search-results p').first()).toContainText('in spring. [...] The boiler warranty');
+  await shot(page, '25-search-inside-documents');
+  await page.locator('#search-results a').first().click();
+  await expect(page.locator('#reader-note')).toHaveText('The passage your search found is highlighted.');
+  await expect(page.locator('#reader-content mark').first()).toContainText('serviced in spring');
+
+  await openTab(page, 'Documents');
+  await page.getByRole('link', { name: 'Dates to act on' }).click();
+  await expect(page.locator('#date-list > li')).toHaveCount(3);
+  await expect(page.locator('#date-list > li').first()).toContainText(/in [\d.,\s]+ days/);
+  await expect(page.locator('#date-list > li').last()).toContainText('days ago');
+  await expect(page.locator('#date-list b')).toHaveCount(0);
+  // No new page is wider than a phone.
+  await page.setViewportSize({ width: 360, height: 740 });
+  for (const route of ['ask', 'add', 'documents', 'notes', 'search', 'dates', 'account']) {
+    await page.goto(`/#/${route}`);
+    await expect(page.locator(`#${route}-page`)).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+    await page.screenshot({ path: `test-results/phone-${route}.png`, fullPage: true, animations: 'disabled' });
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto('/#/dates');
+  await shot(page, '26-dates-to-act-on');
+
+  // Nothing of it is left on the page for whoever signs in next.
+  await openTab(page, 'Account');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in or create your private vault' })).toBeVisible();
+  for (const id of ['#search-results', '#date-list', '#note-list', '#earlier-list', '#answer']) {
+    await expect(page.locator(id)).toBeEmpty();
+  }
+});
+
+test('an authenticator app, a passkey and recovery codes sign in, and a password alone does not', async ({ page }) => {
+  test.setTimeout(120_000);
+  const devtools = await page.context().newCDPSession(page);
+  await devtools.send('WebAuthn.enable');
+  await devtools.send('WebAuthn.addVirtualAuthenticator', {
+    options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true },
+  });
+  const email = uniqueEmail('second-step');
+  await signUp(page, email, LOCALHOST);
+  await openTab(page, 'Account');
+  await page.getByLabel('Confirm with your password').fill('not the password');
+  await page.getByRole('button', { name: 'Set up authenticator app' }).click();
+  await expect(page.locator('#status')).toHaveText('Your current password is incorrect');
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Set up authenticator app' }).click();
+  await expect(page.locator('#totp-qr')).toBeVisible();
+  expect(await page.locator('#totp-qr').evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true);
+  const secret = ((await page.locator('#totp-secret').textContent()) ?? '').replace(/\s/g, '');
+  await page.getByLabel('Code from the app').fill(totpCode(secret));
+  await page.getByRole('button', { name: 'Turn on' }).click();
+  await expect(page.locator('#recovery-codes li')).toHaveCount(10);
+  const recoveryCode = (await page.locator('#recovery-codes li').first().textContent()) ?? '';
+  await expect(page.locator('#security-summary')).toContainText('10 recovery codes left');
+
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Add a passkey' }).click();
+  await expect(page.locator('#passkey-list')).toContainText('My passkey');
+  // Leaving the page takes the codes off it.
+  await openTab(page, 'Ask');
+  await openTab(page, 'Account');
+  await expect(page.locator('#recovery-codes')).toBeEmpty();
+  await expect(page.locator('#security-summary')).toContainText('An authenticator app is set up.');
+  await shot(page, '27-two-step-sign-in');
+
+  const signOut = async (): Promise<void> => {
+    await openTab(page, 'Account');
+    await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  };
+  const signIn = page.getByRole('button', { name: 'Sign in', exact: true });
+  await signOut();
+  await page.getByRole('button', { name: 'Use a passkey' }).click();
+  await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
+
+  await signOut();
+  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
+  await signIn.click();
+  await expect(page.locator('#second-step-hint')).toContainText('authenticator app');
+  await page.getByLabel('Code', { exact: true }).fill('000000');
+  await signIn.click();
+  await expect(page.locator('#status')).toContainText('That code is not right');
+  // The next step's code, because the one that turned it on cannot be used again.
+  await page.getByLabel('Code', { exact: true }).fill(totpCode(secret, Date.now() + 30_000));
+  await signIn.click();
+  await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
+
+  await signOut();
+  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
+  await signIn.click();
+  await page.getByLabel('Code', { exact: true }).fill(recoveryCode);
+  await signIn.click();
+  await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
+
+  await openTab(page, 'Account');
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Remove authenticator app' }).click();
+  await expect(page.locator('#status')).toHaveText('Authenticator app removed.');
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Remove passkey My passkey' }).click();
+  await expect(page.locator('#security-summary')).toContainText('Off:');
+});
+
+test('a backup restores into another server, and passkeys are not offered on an IP address', async ({ page }) => {
+  await signUp(page, uniqueEmail('backup'));
+  await expect(page.locator('#passkey-login-button')).toBeHidden();
+  await add(page, 'Mortgage', 'finance', 'The mortgage ends in March 2041.');
+  await openTab(page, 'Account');
+  await expect(page.getByRole('button', { name: 'Add a passkey' })).toBeHidden();
+  await page.getByLabel('Backup passphrase (minimum 12 characters)').fill(PASSPHRASE);
+  await page.getByLabel('Repeat the passphrase').fill(`${PASSPHRASE}!`);
+  await page.getByRole('button', { name: 'Download backup' }).click();
+  await expect(page.locator('#status')).toHaveText('The two passphrases do not match.');
+  await page.getByLabel('Repeat the passphrase').fill(PASSPHRASE);
+  const downloading = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Download backup' }).click();
+  const backup = await downloading;
+  expect(backup.suggestedFilename()).toMatch(/^baby-model-\d{4}-\d\d-\d\d\.bmbackup$/);
+
+  // The Ergo portal has a data directory, and so a master key, of its own.
+  await signUp(page, uniqueEmail('restored'), ERGO_PORTAL);
+  await openTab(page, 'Account');
+  await page.locator('#restore-file').setInputFiles(await backup.path());
+  await page.locator('#restore-passphrase').fill('not the passphrase');
+  await page.getByRole('button', { name: 'Restore backup' }).click();
+  await expect(page.locator('#status')).toHaveClass(/error/);
+  await page.locator('#restore-passphrase').fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Restore backup' }).click();
+  await expect(page.locator('#status')).toHaveText('Restored 1 document, 0 models and 0 notes.');
+  await shot(page, '28-backup-and-restore');
+  await openTab(page, 'Documents');
+  await page.locator('#document-list').getByRole('link', { name: 'Mortgage' }).click();
+  await expect(page.locator('#reader-content')).toContainText('March 2041');
+});
+
+test('the demo offers search, notes and scope, and hides what needs a server', async ({ page }) => {
+  await signUp(page, uniqueEmail('demo'), DEMO);
+  await add(page, 'Mortgage', 'finance', 'The mortgage ends in March 2041.');
+  await ask(page, 'When does the mortgage end?');
+  await page.locator('#save-note-button').click();
+  await expect(page.locator('#status')).toHaveText('Saved to your notes.');
+  await openTab(page, 'Documents');
+  await page.getByRole('link', { name: 'Search inside documents' }).click();
+  await page.locator('#search-query').fill('mortgages');
+  await page.locator('#search-button').click();
+  await expect(page.locator('#search-summary')).toHaveText('Found 1 passage.');
+  await openTab(page, 'Account');
+  await expect(page.locator('#sessions-heading')).toBeVisible();
+  await expect(page.locator('#security-section')).toBeHidden();
+  await expect(page.locator('#backup-section')).toBeHidden();
+  await openTab(page, 'Add');
+  await expect(page.locator('#file-label')).toHaveText('…or upload a UTF-8 text file');
+});

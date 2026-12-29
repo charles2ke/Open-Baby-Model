@@ -7,57 +7,9 @@ import type { Express } from 'express';
 import { createApp, findWebRoot, ROBOTS_TAG, SESSION_COOKIE, parseCookies } from '../../server/src/app.js';
 import { openDatabase } from '../../server/src/lib/db.js';
 import { MAX_MODELS } from '../../server/src/lib/store.js';
-import { generateDataKey } from '../../server/src/lib/crypto.js';
-import type { AppConfig } from '../../server/src/lib/config.js';
 import { NO_ANSWER, NO_MODEL_ANSWER } from '../../server/src/lib/model.js';
 import { REDACTED } from '../../server/src/lib/text.js';
-
-const PASSWORD = 'a-very-long-password';
-
-function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
-  return {
-    dataDir: '/tmp/baby-model-test',
-    databaseFile: ':memory:',
-    masterKey: generateDataKey(),
-    secureCookies: false,
-    maxUploadBytes: 64 * 1024,
-    maxFileBytes: 1024 * 1024,
-    extractTimeoutMs: 60_000,
-    maxBackupBytes: 1024 * 1024,
-    sessionTtlMs: 60_000,
-    maxTrainingWords: 10_000,
-    ...overrides,
-  };
-}
-
-interface Session {
-  cookie: string;
-  csrfToken: string;
-}
-
-/** The session a response issued, through its cookie and CSRF token. */
-function sessionFrom(response: request.Response): Session {
-  return {
-    cookie: (response.headers['set-cookie'] as unknown as string[])[0].split(';')[0],
-    csrfToken: response.body.csrfToken,
-  };
-}
-
-async function register(app: Express, email: string): Promise<Session> {
-  return sessionFrom(
-    await request(app).post('/api/auth/register').send({ email, password: PASSWORD }).expect(201),
-  );
-}
-
-async function login(app: Express, email: string, password = PASSWORD): Promise<Session> {
-  return sessionFrom(
-    await request(app).post('/api/auth/login').send({ email, password }).expect(200),
-  );
-}
-
-function authed(app: Express, method: 'get' | 'post' | 'delete', url: string, session: Session) {
-  return request(app)[method](url).set('Cookie', session.cookie).set('X-CSRF-Token', session.csrfToken);
-}
+import { authed, login, PASSWORD, register, sessionFrom, testConfig, type Session } from './api-helpers.js';
 
 describe('api', () => {
   let app: Express;

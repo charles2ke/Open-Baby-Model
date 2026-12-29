@@ -9,10 +9,8 @@ export type Extract = (data: Uint8Array) => Promise<ConvertedText>;
 const MAX_CONCURRENT = 2;
 const MAX_HEAP_MB = 1024;
 
-const WORKER_URL = new URL(
-  import.meta.url.endsWith('.ts') ? './extract-worker.ts' : './extract-worker.js',
-  import.meta.url,
-);
+/** Beside this module, as TypeScript when run with tsx and as JavaScript once compiled. */
+const WORKER_URL = new URL(import.meta.url.replace(/extraction(\.[jt]s).*$/, 'extract-worker$1'));
 
 /**
  * Reads files in worker threads, so that a large or malicious one neither

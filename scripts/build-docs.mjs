@@ -50,6 +50,17 @@ const CAPTIONS = {
     'With Amazon Ergo configured, answers are written from the best-matching passages and cited by number (shown with a local stand-in for Ergo)',
   '21-live-demo.png':
     'The live demo on GitHub Pages runs the portal entirely in the browser, with a sample vault to try',
+  '22-answer-from-pdf-page.png':
+    'PDF, Word and scanned files are read on the server, and a PDF is cited by page',
+  '23-follow-up-and-scope.png':
+    'Follow up on a question, and choose which documents may answer it',
+  '24-notes.png': 'Keep answers as notes, or write a briefing quoted from your documents',
+  '25-search-inside-documents.png': 'Search inside documents with every match highlighted',
+  '26-dates-to-act-on.png': 'Expiry, renewal and due dates, each with the sentence that states it',
+  '27-two-step-sign-in.png':
+    'Protect the vault with an authenticator app, passkeys and recovery codes',
+  '28-backup-and-restore.png':
+    'Restore an encrypted backup into an empty vault on any server',
 };
 
 function replaceSection(markdown, name, body) {

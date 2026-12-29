@@ -1,0 +1,196 @@
+import { zipSync, strToU8 } from 'fflate';
+import { describe, expect, it } from 'vitest';
+import { extractText, reflow } from '../../server/src/lib/extract.js';
+import { convertTextFile, FileError, fileKind, rowsToText } from '../../server/src/lib/formats.js';
+import { sampleDocx, sampleImage, samplePdf, sampleZip, scannedPdf } from '../sample-files.js';
+
+describe('file kinds', () => {
+  it('recognises files by their first bytes', () => {
+    expect(fileKind(samplePdf([['x']]))).toBe('pdf');
+    expect(fileKind(sampleZip({ a: 'b' }))).toBe('zip');
+    expect(fileKind(sampleImage(['x']))).toBe('image');
+    expect(fileKind(sampleImage(['x'], 'image/jpeg'))).toBe('image');
+    expect(fileKind(Buffer.from('RIFF0000WEBP'))).toBe('image');
+    expect(fileKind(Buffer.from('RIFF0000WAVE'))).toBeUndefined();
+    expect(fileKind(Buffer.from([0xd0, 0xcf, 0x11, 0xe0]))).toBe('legacy-office');
+    expect(fileKind(Buffer.from('plain text'))).toBeUndefined();
+  });
+});
+
+describe('text conversions', () => {
+  it('names each cell of a table by its column', () => {
+    expect(convertTextFile('policies.csv', '\uFEFFPolicy;Premium;Note\nHome;240;\nCar;310;"No;\nclaims"')).toEqual({
+      text: 'Policy: Home; Premium: 240\nPolicy: Car; Premium: 310; Note: No; claims',
+      source: 'csv',
+    });
+    expect(rowsToText([['2024', '10'], ['2025', '20']])).toBe('2024; 10\n2025; 20');
+    expect(rowsToText([['Name'], ['Ada', 'extra']])).toBe('Name: Ada; extra');
+    expect(rowsToText([])).toBe('');
+  });
+
+  it('keeps a text file that holds no columns as it is', () => {
+    expect(convertTextFile('letter.csv', 'Dear Ada')).toEqual({ text: 'Dear Ada', source: 'text' });
+    expect(convertTextFile('empty.tsv', '')).toEqual({ text: '', source: 'text' });
+    expect(convertTextFile('README', '# not markdown')).toEqual({ text: '# not markdown', source: 'text' });
+  });
+
+  it('removes markup from Markdown', () => {
+    const markdown = '# Home\n\n> Quote\n- [x] **Boiler** serviced\n:\n```\ncode\n```\n[policy](https://x.example)\n\n| Item | Cost |\n| --- | --- |\n| Roof | 900 |';
+    const { text, source } = convertTextFile('notes.md', markdown);
+    expect(source).toBe('markdown');
+    expect(text.split('\n').filter(Boolean)).toEqual([
+      'Home', 'Quote', 'Boiler serviced', ':', 'code', 'policy', 'Item; Cost', 'Roof; 900',
+    ]);
+  });
+
+  it('keeps what was said in a transcript', () => {
+    expect(convertTextFile('call.vtt', 'WEBVTT\n\n1\n00:00.000 --> 00:02.000\n<v Dr Smith>The scan is <i>clear</i>.</v>')).toEqual({
+      text: 'Dr Smith: The scan is clear.',
+      source: 'transcript',
+    });
+    expect(convertTextFile('call.srt', '1\r\n00:00:00,000 --> 00:00:02,000\r\nHello.\r\n').text).toBe('Hello.');
+  });
+});
+
+describe('hostile text', () => {
+  it('reads long lines of markup quickly', () => {
+    const started = Date.now();
+    for (const mark of ['[', '-', '`a ', '** ', '|', '<', '<v a']) {
+      const line = `${mark.repeat(200_000)}x`;
+      convertTextFile('a.md', line);
+      convertTextFile('a.vtt', line);
+    }
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+});
+
+describe('PDF files', () => {
+  it('reads each page and marks where it ends', async () => {
+    const { text, source } = await extractText(samplePdf([['Cholesterol was 62 mg/dL.', 'The next test is due'], ['Blood pressure was normal.']]));
+    expect(source).toBe('pdf');
+    expect(text.split('\f').map((page) => page.trim())).toEqual([
+      'Cholesterol was 62 mg/dL.\nThe next test is due',
+      'Blood pressure was normal.',
+      '',
+    ]);
+  });
+
+  it('reads scanned pages with OCR, and keeps the text of the others', async () => {
+    const { text, source } = await extractText(await scannedPdf([['Certificate of insurance'], []]));
+    expect(source).toBe('scan');
+    expect(text).toContain('Certificate of insurance');
+  }, 60_000);
+
+  it('refuses damaged, empty, oversized and protected files', async () => {
+    await expect(extractText(Buffer.from('%PDF-1.7 broken'))).rejects.toThrow('That PDF could not be read');
+    await expect(extractText(await scannedPdf([[]]))).rejects.toThrow('No text could be found in that file');
+    await expect(extractText(samplePdf(Array(501).fill(['x'])))).rejects.toThrow('at most 500 pages');
+    await expect(extractText(await scannedPdf(Array(31).fill([])))).rejects.toThrow('31 pages of that PDF have no text');
+    await expect(extractText(protectedPdf())).rejects.toThrow('protected with a password');
+  }, 60_000);
+
+  it('rejoins lines split to fit the page', () => {
+    expect(reflow('The repay-\nment is taken\nmonthly from\nHarbour Bank.\nTotal: 5\nNext')).toBe(
+      'The repayment is taken monthly from Harbour Bank.\nTotal: 5\nNext',
+    );
+  });
+});
+
+/** The shortest PDF that says it is encrypted, with a password nobody gave. */
+function protectedPdf(): Buffer {
+  const zeros = '0'.repeat(64);
+  return Buffer.from(
+    `%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n` +
+      `3 0 obj<</Filter/Standard/V 1/R 2/O<${zeros}>/U<${zeros}>/P -4>>endobj\n` +
+      `trailer<</Root 1 0 R/Encrypt 3 0 R/ID[<00><00>]>>\n%%EOF`,
+  );
+}
+
+describe('images', () => {
+  it('reads a scan with OCR', async () => {
+    const { text, source } = await extractText(sampleImage(['Tetanus booster given in 2021.']));
+    expect(source).toBe('scan');
+    expect(text).toContain('Tetanus booster given in 2021');
+  }, 60_000);
+
+  it('refuses an image that is damaged', async () => {
+    const image = sampleImage(['x']).subarray(0, 60);
+    await expect(extractText(image)).rejects.toBeInstanceOf(FileError);
+  }, 60_000);
+});
+
+describe('Office files', () => {
+  it('reads the paragraphs, tables and notes of a Word document', async () => {
+    const document = sampleDocx(['Smith &amp; Sons &#8211; &#x41;&#x110000;&nope;', 'Second'], [['Premium', '240'], ['Excess', '100']]);
+    expect(await extractText(document)).toEqual({
+      text: 'Smith & Sons – A&#x110000;&nope;\nSecond\nPremium; 240\nExcess; 100',
+      source: 'docx',
+    });
+    const withBreaks = sampleZip({
+      'word/document.xml':
+        '<w:document><w:p><w:instrText>HIDDEN</w:instrText><w:t>One</w:t><w:tab/><w:t>two</w:t><w:br/><w:t>three</w:t><w:t/></w:p>' +
+        '<w:tbl><w:tr><w:tc><w:p><w:t>a</w:t><w:br/><w:t>b</w:t></w:p></w:tc></w:tr></w:tbl><!-- c --></w:document',
+      'word/footnotes.xml': '<w:footnotes><w:p><w:t>A footnote.</w:t></w:p></w:footnotes>tail',
+    });
+    expect((await extractText(withBreaks)).text).toBe('One two\nthree\na b\nA footnote.');
+  });
+
+  it('reads slides in order, then their notes', async () => {
+    const slide = (text: string): string => `<p:sld><a:p><a:t>${text}</a:t></a:p></p:sld>`;
+    expect(
+      await extractText(
+        sampleZip({
+          'ppt/slides/slide10.xml': slide('Last'),
+          'ppt/slides/slide2.xml': slide('First'),
+          'ppt/notesSlides/notesSlide1.xml': slide('Say hello'),
+        }),
+      ),
+    ).toEqual({ text: 'Slide 1\nFirst\nSlide 2\nLast\nSay hello', source: 'pptx' });
+  });
+
+  it('reads the sheets of a workbook with names, dates and shared strings', async () => {
+    const workbook = (date1904: string): Buffer =>
+      sampleZip({
+        'xl/workbook.xml': `<workbook><workbookPr ${date1904}/><sheets><sheet name="Policies" r:id="rId1"/><sheet/></sheets></workbook>`,
+        'xl/_rels/workbook.xml.rels':
+          '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship/></Relationships>',
+        'xl/styles.xml':
+          '<styleSheet><numFmts><numFmt numFmtId="164" formatCode="yyyy\\-mm"/><numFmt numFmtId="165" formatCode="0.0&quot;d&quot;"/><numFmt/></numFmts>' +
+          '<cellStyleXfs><xf numFmtId="14"/></cellStyleXfs><cellXfs><xf numFmtId="0"/><xf numFmtId="14"></xf><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="46"/></cellXfs></styleSheet>',
+        'xl/sharedStrings.xml': '<sst>\n<si><t>Policy</t></si><si><r><t>Ho</t></r><r><t>me</t></r></si><si/></sst>',
+        'xl/worksheets/sheet1.xml':
+          '<worksheet><sheetData>\n<row><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>Ends</t></is></c><c r="C1" t="str"><v>Paid</v></c><c r="D1" t="str"><v>Late</v></c><c r="AA1" t="str"><v>Far</v></c></row>' +
+          '<row><c r="A2" t="s"><v>1</v></c><c r="B2" s="1"><v>45658</v></c><c r="C2" t="b"><v>1</v></c><c r="D2" t="b"><v>0</v></c></row>' +
+          '<row><c r="A3" t="s"><v>99</v></c><c r="B3" s="2"><v>45658.5</v></c><c r="C3" s="3"><v>7</v></c><c r="D3" s="4"><v>1e300</v></c><c s="1"><v></v></c></row>' +
+          '</sheetData></worksheet>',
+        'xl/worksheets/sheet2.xml': '<worksheet><row><c t="str"><v>Alone</v></c></row></worksheet>',
+        'xl/worksheets/sheet3.xml': '<worksheet/>',
+      });
+    const { text, source } = await extractText(workbook(''));
+    expect(source).toBe('xlsx');
+    expect(text).toBe(
+      'Sheet Policies\nHome; 2025-01-01; yes; no\n2025-01-01 12:00; 7; 1e+300\nSheet 2\nAlone'.replace(
+        'Home;',
+        'Policy; Ends; Paid; Late; Far\nHome;',
+      ),
+    );
+    expect((await extractText(workbook('date1904="1"'))).text).toContain('2029-01-02');
+  });
+
+  it('reads a workbook that has nothing but a sheet', async () => {
+    const sheet = '<worksheet><row><c r="A1"><v>12</v></c></row></worksheet>';
+    expect((await extractText(sampleZip({ 'xl/worksheets/sheet1.xml': sheet }))).text).toBe('Sheet 1\n12');
+  });
+
+  it('refuses other archives, damaged ones and ones that unpack to too much', async () => {
+    await expect(extractText(sampleZip({ 'a.txt': 'x' }))).rejects.toThrow('not a Word, PowerPoint or Excel file');
+    await expect(extractText(sampleDocx(['x']).subarray(0, 40))).rejects.toThrow('That file could not be read');
+    const bomb = Buffer.from(zipSync({ 'word/document.xml': new Uint8Array(101 * 1024 * 1024) }));
+    expect(bomb.length).toBeLessThan(1024 * 1024);
+    await expect(extractText(bomb)).rejects.toThrow('too large once it is unpacked');
+  }, 30_000);
+
+  it('says what to do with older Office files', async () => {
+    await expect(extractText(Buffer.from([0xd0, 0xcf, 0x11, 0xe0]))).rejects.toThrow('Save the file as .docx');
+  });
+});

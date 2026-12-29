@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
 import { strFromU8, unzipSync } from 'fflate';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import type { TextItem } from 'pdfjs-dist/types/src/display/api.js';
 import { createWorker, type Worker as OcrWorker } from 'tesseract.js';
 
 import { FileError, fileKind, rowsToText, type ConvertedText } from './formats.js';
@@ -24,6 +25,8 @@ const MAX_OCR_PAGES = 30;
 /** Largest page rendered for OCR: an A4 page at 200 dots per inch is under 4 million pixels. */
 const MAX_PAGE_PIXELS = 8_000_000;
 const OCR_SCALE = 200 / 72;
+/** Largest picture on a page that is decoded: an A4 page scanned at 600 dots per inch is 35 million pixels. */
+const MAX_IMAGE_PIXELS = 64_000_000;
 /** A page with less text than this is treated as a scan, such as one holding only a page number. */
 const MIN_PAGE_TEXT = 16;
 /** Most a file may unpack to, so that a small archive cannot fill the memory. */
@@ -80,8 +83,8 @@ type PdfPage = Awaited<ReturnType<Awaited<ReturnType<typeof getDocument>['promis
 async function pageText(page: PdfPage): Promise<string> {
   const { items } = await page.getTextContent();
   return reflow(
-    items
-      .map((item) => ('str' in item ? `${item.str}${item.hasEOL ? '\n' : ''}` : ''))
+    (items as TextItem[])
+      .map((item) => `${item.str}${item.hasEOL ? '\n' : ''}`)
       .join('')
       .replaceAll(PAGE_END, ' ')
       .trim(),
@@ -106,6 +109,7 @@ async function readPdf(data: Uint8Array): Promise<ConvertedText> {
     standardFontDataUrl: `${assets}/standard_fonts/`,
     wasmUrl: `${assets}/wasm/`,
     iccUrl: `${assets}/iccs/`,
+    maxImageSize: MAX_IMAGE_PIXELS,
     verbosity: 0,
   });
   let ocr: OcrWorker | undefined;

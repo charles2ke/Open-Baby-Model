@@ -26,6 +26,12 @@ const TAG_BYTES = 16;
 /** Costs about 128 MB and a fraction of a second, because a stolen backup can be guessed at offline. */
 const SCRYPT = { N: 2 ** 17, r: 8, p: 1, maxmem: 256 * 1024 * 1024 };
 
+const scryptAsync = promisify(crypto.scrypt) as (
+  passphrase: string,
+  salt: Buffer,
+  length: number,
+  options: crypto.ScryptOptions,
+) => Promise<Buffer>;
 const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip) as (data: Buffer, options: { maxOutputLength: number }) => Promise<Buffer>;
 
@@ -119,11 +125,7 @@ const contentSchema = z
 export type BackupContent = z.infer<typeof contentSchema>;
 
 function deriveKey(passphrase: string, salt: Buffer): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    crypto.scrypt(passphrase.normalize('NFKC'), salt, 32, SCRYPT, (error, key) =>
-      error ? reject(error) : resolve(key),
-    );
-  });
+  return scryptAsync(passphrase.normalize('NFKC'), salt, 32, SCRYPT);
 }
 
 /** Seals a backup of at most `maxBytes` before compression, which is also the most that can be restored. */
