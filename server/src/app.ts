@@ -456,6 +456,10 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
       if (req.file) {
         const { buffer, originalname } = req.file;
         if (fileKind(buffer)) {
+          if (buffer.length > config.maxFileBytes) {
+            res.status(413).json({ error: 'Upload too large' });
+            return;
+          }
           // Checked before the file is read, which can take a minute for a scan.
           if (!documentSchema.shape.category.safeParse(body.category).success) {
             res.status(400).json({ error: 'A title, a supported category and content are required' });
