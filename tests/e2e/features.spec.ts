@@ -16,6 +16,8 @@ type BackupTestWindow = Window & {
   holdBackupBlob?: boolean;
   backupBlobStarted?: boolean;
   releaseBackupBlob?: () => Promise<void>;
+  backupBlobResumed?: boolean;
+  backupFetchFinished?: Record<string, boolean>;
 };
 
 type AuthTestWindow = Window & {
@@ -30,14 +32,17 @@ function uniqueEmail(prefix: string): string {
 
 async function signUp(page: Page, email: string, url = '/'): Promise<void> {
   await page.goto(url);
+  await signUpHere(page, email);
+}
+
+async function signUpHere(page: Page, email: string): Promise<void> {
   await page.getByLabel('Email').fill(email);
   await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
   await page.getByRole('button', { name: 'Create account' }).click();
   await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
 }
 
-async function signIn(page: Page, email: string, password: string, url = '/'): Promise<void> {
-  await page.goto(url);
+async function signInHere(page: Page, email: string, password: string): Promise<void> {
   await page.getByLabel('Email').fill(email);
   await page.getByLabel('Password (minimum 12 characters)').fill(password);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
@@ -397,10 +402,12 @@ test('delayed security actions stay scoped to the session that started them', as
   await setup.ready;
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
 
-  await signUp(page, uniqueEmail('delayed-security-b'), LOCALHOST);
+  await signUpHere(page, uniqueEmail('delayed-security-b'));
   await openTab(page, 'Account');
   await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await expect(page.locator('#totp-setup-button')).toBeDisabled();
   setup.release();
+  await expect(page.locator('#totp-setup-button')).toBeEnabled();
   await expect(page.locator('#totp-form')).toBeHidden();
   await expect(page.locator('#totp-secret')).toBeEmpty();
   await expect(page.locator('#security-password')).toHaveValue(PASSWORD);
@@ -415,10 +422,12 @@ test('delayed security actions stay scoped to the session that started them', as
   await enable.ready;
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
 
-  await signUp(page, uniqueEmail('delayed-security-c'), LOCALHOST);
+  await signUpHere(page, uniqueEmail('delayed-security-c'));
   await openTab(page, 'Account');
   await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await expect(page.locator('#totp-enable-button')).toBeDisabled();
   enable.release();
+  await expect(page.locator('#totp-enable-button')).toBeEnabled();
   await expect(page.locator('#recovery-codes')).toBeEmpty();
   await expect(page.locator('#security-password')).toHaveValue(PASSWORD);
   await expect(page.locator('#status')).not.toContainText('Two-step sign-in is on');
@@ -431,10 +440,12 @@ test('delayed security actions stay scoped to the session that started them', as
   await recoveryCodes.ready;
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
 
-  await signUp(page, uniqueEmail('delayed-security-d'), LOCALHOST);
+  await signUpHere(page, uniqueEmail('delayed-security-d'));
   await openTab(page, 'Account');
   await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await expect(page.locator('#recovery-codes-button')).toBeDisabled();
   recoveryCodes.release();
+  await expect(page.locator('#recovery-codes-button')).toBeEnabled();
   await expect(page.locator('#recovery-codes')).toBeEmpty();
   await expect(page.locator('#security-password')).toHaveValue(PASSWORD);
   await recoveryCodes.remove();
@@ -451,9 +462,10 @@ test('delayed security actions stay scoped to the session that started them', as
   await options.ready;
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
 
-  await signUp(page, uniqueEmail('delayed-security-e'), LOCALHOST);
+  await signUpHere(page, uniqueEmail('delayed-security-e'));
   await openTab(page, 'Account');
   await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await expect(page.locator('#passkey-add-button')).toBeDisabled();
   options.release();
   await expect(page.locator('#passkey-add-button')).toBeEnabled();
   expect(passkeyRegistrations).toBe(0);
@@ -644,10 +656,27 @@ test('one sign-in attempt at a time covers password and passkey ceremonies', asy
 test('stale backup responses and errors cannot affect a later session', async ({ page }) => {
   await page.addInitScript(() => {
     const testWindow = window as BackupTestWindow;
+    testWindow.backupFetchFinished = {};
     const nativeFetch = window.fetch.bind(window);
     window.fetch = async (...args) => {
-      const response = await nativeFetch(...args);
       const url = args[0] instanceof Request ? args[0].url : String(args[0]);
+      const passphrase = url.includes('/api/account/backup') && typeof args[1]?.body === 'string'
+        ? (JSON.parse(args[1].body) as { passphrase: string }).passphrase
+        : undefined;
+      const markFinished = () => {
+        if (passphrase) {
+          // A task runs after the fetch consumer's promise continuations have drained.
+          setTimeout(() => { testWindow.backupFetchFinished![passphrase] = true; }, 0);
+        }
+      };
+      let response: Response;
+      try {
+        response = await nativeFetch(...args);
+      } catch (error) {
+        markFinished();
+        throw error;
+      }
+      markFinished();
       if (!testWindow.holdBackupBlob || !url.includes('/api/account/backup') || !response.ok) {
         return response;
       }
@@ -655,12 +684,17 @@ test('stale backup responses and errors cannot affect a later session', async ({
       const blob = new Promise<Blob>((resolve) => {
         resolveBlob = resolve;
       });
-      testWindow.backupBlobStarted = true;
-      testWindow.releaseBackupBlob = async () => resolveBlob(await response.blob());
+      testWindow.releaseBackupBlob = async () => {
+        resolveBlob(await response.blob());
+        setTimeout(() => { testWindow.backupBlobResumed = true; }, 0);
+      };
       return new Proxy(response, {
         get(target, property) {
           if (property === 'blob') {
-            return () => blob;
+            return () => {
+              testWindow.backupBlobStarted = true;
+              return blob;
+            };
           }
           const value = Reflect.get(target, property, target);
           return typeof value === 'function' ? value.bind(target) : value;
@@ -697,7 +731,7 @@ test('stale backup responses and errors cannot affect a later session', async ({
   await page.getByRole('button', { name: 'Download backup' }).click();
   await staleResponseReady.promise;
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
-  await signIn(page, email, PASSWORD);
+  await signInHere(page, email, PASSWORD);
   await openTab(page, 'Account');
   await page.getByLabel('Backup passphrase (minimum 12 characters)').fill('current session phrase');
   await page.getByLabel('Repeat the passphrase').fill('current session phrase');
@@ -705,9 +739,10 @@ test('stale backup responses and errors cannot affect a later session', async ({
   await page.getByRole('button', { name: 'Download backup' }).click();
   await currentResponseReady.promise;
   releaseStaleResponse.resolve();
-  await page.waitForTimeout(100);
+  await page.waitForFunction(() => (window as BackupTestWindow).backupFetchFinished?.['original backup phrase'] === true);
   await expect(page.locator('#backup-button')).toBeDisabled();
   await expect(page.locator('#backup-button')).toHaveText('Encrypting…');
+  await expect(page.getByLabel('Backup passphrase (minimum 12 characters)')).toHaveValue('current session phrase');
   expect(downloads).toBe(0);
   const currentDownload = page.waitForEvent('download');
   releaseCurrentResponse.resolve();
@@ -715,6 +750,7 @@ test('stale backup responses and errors cannot affect a later session', async ({
   expect(backup.suggestedFilename()).toMatch(/^baby-model-\d{4}-\d\d-\d\d\.bmbackup$/);
   await expect(page.locator('#backup-button')).toBeEnabled();
   await expect(page.locator('#backup-button')).toHaveText('Download backup');
+  await expect(page.locator('#status')).toContainText('Backup downloaded.');
   expect(downloads).toBe(1);
   await page.unroute('**/api/account/backup');
 
@@ -726,39 +762,77 @@ test('stale backup responses and errors cannot affect a later session', async ({
   await page.getByRole('button', { name: 'Download backup' }).click();
   await page.waitForFunction(() => (window as BackupTestWindow).backupBlobStarted === true);
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
-  await signIn(page, email, PASSWORD);
+  await signInHere(page, email, PASSWORD);
   await openTab(page, 'Account');
+  await page.evaluate(() => { (window as BackupTestWindow).holdBackupBlob = false; });
   await page.getByLabel('Backup passphrase (minimum 12 characters)').fill('later session phrase');
   await page.getByLabel('Repeat the passphrase').fill('later session phrase');
+  const laterBackup = await holdResponse(page, '/api/account/backup', 'POST');
+  await page.getByRole('button', { name: 'Download backup' }).click();
+  await laterBackup.ready;
   await page.evaluate(async () => {
     const testWindow = window as BackupTestWindow;
-    await testWindow.releaseBackupBlob?.();
-    testWindow.holdBackupBlob = false;
+    if (!testWindow.releaseBackupBlob) throw new Error('The old blob was not held.');
+    await testWindow.releaseBackupBlob();
   });
-  await expect(page.locator('#backup-button')).toBeEnabled();
+  await page.waitForFunction(() => (window as BackupTestWindow).backupBlobResumed === true);
+  await expect(page.locator('#backup-button')).toBeDisabled();
+  await expect(page.locator('#backup-button')).toHaveText('Encrypting…');
   expect(downloads).toBe(1);
   await expect(page.getByLabel('Backup passphrase (minimum 12 characters)')).toHaveValue('later session phrase');
+  const laterDownload = page.waitForEvent('download');
+  laterBackup.release();
+  expect((await laterDownload).suggestedFilename()).toMatch(/^baby-model-\d{4}-\d\d-\d\d\.bmbackup$/);
+  await expect(page.locator('#backup-button')).toBeEnabled();
+  await expect(page.locator('#status')).toContainText('Backup downloaded.');
+  expect(downloads).toBe(2);
+  await laterBackup.remove();
 
   const failed = deferred();
   const releaseFailure = deferred();
+  const finalResponseReady = deferred();
+  const releaseFinalResponse = deferred();
   await page.route('**/api/account/backup', async (route) => {
-    failed.resolve();
-    await releaseFailure.promise;
-    await route.abort();
+    const { passphrase } = route.request().postDataJSON() as { passphrase: string };
+    if (passphrase === 'failing backup phrase') {
+      failed.resolve();
+      await releaseFailure.promise;
+      await route.abort();
+    } else {
+      const response = await route.fetch();
+      finalResponseReady.resolve();
+      await releaseFinalResponse.promise;
+      await route.fulfill({ response });
+    }
   });
+  await page.getByLabel('Backup passphrase (minimum 12 characters)').fill('failing backup phrase');
+  await page.getByLabel('Repeat the passphrase').fill('failing backup phrase');
   await page.getByRole('button', { name: 'Download backup' }).click();
   await failed.promise;
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
-  await signIn(page, email, PASSWORD);
+  await signInHere(page, email, PASSWORD);
   await openTab(page, 'Account');
   await page.getByLabel('Backup passphrase (minimum 12 characters)').fill('final session phrase');
   await page.getByLabel('Repeat the passphrase').fill('final session phrase');
+  await page.getByRole('button', { name: 'Download backup' }).click();
+  await finalResponseReady.promise;
+  const statusBeforeFailure = await page.locator('#status').textContent();
+  const statusClassBeforeFailure = await page.locator('#status').getAttribute('class');
   releaseFailure.resolve();
-  await expect(page.locator('#backup-button')).toBeEnabled();
-  await page.unroute('**/api/account/backup');
-  await expect(page.locator('#status')).not.toContainText(/fetch/i);
+  await page.waitForFunction(() => (window as BackupTestWindow).backupFetchFinished?.['failing backup phrase'] === true);
+  await expect(page.locator('#backup-button')).toBeDisabled();
+  await expect(page.locator('#backup-button')).toHaveText('Encrypting…');
+  await expect(page.locator('#status')).toHaveText(statusBeforeFailure ?? '');
+  expect(await page.locator('#status').getAttribute('class')).toBe(statusClassBeforeFailure);
   await expect(page.getByLabel('Backup passphrase (minimum 12 characters)')).toHaveValue('final session phrase');
-  expect(downloads).toBe(1);
+  expect(downloads).toBe(2);
+  const finalDownload = page.waitForEvent('download');
+  releaseFinalResponse.resolve();
+  expect((await finalDownload).suggestedFilename()).toMatch(/^baby-model-\d{4}-\d\d-\d\d\.bmbackup$/);
+  await expect(page.locator('#backup-button')).toBeEnabled();
+  await expect(page.locator('#status')).toContainText('Backup downloaded.');
+  expect(downloads).toBe(3);
+  await page.unroute('**/api/account/backup');
 });
 
 test('the demo offers search, notes and scope, and hides what needs a server', async ({ page }) => {

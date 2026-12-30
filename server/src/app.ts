@@ -693,7 +693,7 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
       return;
     }
     const { answer, audit } = await answerFrom(question, history, sources);
-    if (!store.getUserById(user.id)) {
+    if (!hasCurrentAccountSession(req.sessionToken as string, user.id)) {
       res.status(401).json({ error: 'Authentication required' });
       return;
     }

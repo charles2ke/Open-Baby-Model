@@ -184,6 +184,39 @@ describe('files, search, notes and backups', () => {
     expect(sent[1]).not.toContain(history[0]);
   });
 
+  it.each(['session', 'account'] as const)(
+    'does not return an Ergo answer if the initiating %s is revoked while it is generated',
+    async (invalidated) => {
+      const slowDb = openDatabase(':memory:');
+      let sessionToken = '';
+      let userId = 0;
+      const withErgo = createApp({
+        config: testConfig({ ergo: { baseUrl: 'https://ergo.example/v1', model: 'ergo', reasoningEffort: 'low', timeoutMs: 1000 } }),
+        db: slowDb,
+        fetch: async () => {
+          const { store } = withErgo.locals as { store: Store };
+          if (invalidated === 'session') {
+            store.deleteSession(sessionToken);
+          } else {
+            store.deleteAccount(userId);
+          }
+          return new Response(JSON.stringify({ choices: [{ message: { content: 'It ends in March 2041 [1].' } }] }));
+        },
+      });
+      const owner = await register(withErgo, 'revoked@example.com');
+      sessionToken = owner.cookie.slice(owner.cookie.indexOf('=') + 1);
+      userId = (withErgo.locals as { store: Store }).store.authenticate('revoked@example.com', 'a-very-long-password')!.id;
+      await authed(withErgo, 'post', '/api/documents', owner)
+        .send({ title: 'Loan', category: 'finance', content: 'The mortgage ends in March 2041.' }).expect(201);
+      const response = await authed(withErgo, 'post', '/api/ask', owner)
+        .send({ question: 'When does the mortgage end?' }).expect(401);
+      expect(response.body).toEqual({ error: 'Authentication required' });
+      expect(slowDb.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'model.ask'").get())
+        .toEqual({ count: 0 });
+      slowDb.close();
+    },
+  );
+
   it('searches inside the documents of their owner', async () => {
     const id = await add('Visit', 'health', 'The doctor prescribed iron tablets. Rest was advised.');
     await add('Bank', 'finance', 'The tablet computer cost 300 pounds.');
