@@ -62,11 +62,17 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-async function holdResponse(page: Page, path: string) {
+async function holdResponse(page: Page, path: string, method?: string) {
   const pattern = `**${path}`;
   const fetched = deferred();
   const release = deferred();
+  let captured = false;
   await page.route(pattern, async (route) => {
+    if (method && (route.request().method() !== method || captured)) {
+      await route.continue();
+      return;
+    }
+    captured = true;
     const response = await route.fetch();
     fetched.resolve();
     await release.promise;
@@ -410,6 +416,80 @@ test('delayed security actions stay scoped to the session that started them', as
   expect(passkeyRegistrations).toBe(0);
   await expect(page.locator('#recovery-codes')).toBeEmpty();
   await options.remove();
+});
+
+test('a delayed upload cannot affect the next session', async ({ page }) => {
+  const nextEmail = uniqueEmail('upload-next');
+  await signUp(page, nextEmail);
+  await add(page, 'Next document', 'finance', 'A different account owns this document.');
+  await openTab(page, 'Account');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await signUp(page, uniqueEmail('upload-first'));
+  const content = 'This private statement belongs to the first account.';
+  await add(page, 'Private original', 'health', content);
+  await openTab(page, 'Add');
+  const upload = await holdResponse(page, '/api/documents', 'POST');
+  await page.locator('#title').fill('Private copy');
+  await page.locator('#content').fill(content);
+  await page.locator('#save-button').click();
+  await upload.ready;
+  await openTab(page, 'Account');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await page.getByLabel('Email').fill(nextEmail);
+  await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
+  await openTab(page, 'Documents');
+  await expect(page.locator('#document-list')).toContainText('Next document');
+  await openTab(page, 'Add');
+  await page.locator('#title').fill('Next draft');
+  upload.release();
+  await expect(page.locator('#save-button')).toBeEnabled();
+  await expect(page.locator('#title')).toHaveValue('Next draft');
+  await expect(page.locator('#add-page')).toBeVisible();
+  await expect(page.locator('#status')).not.toContainText('Private original');
+  await upload.remove();
+});
+
+test('a delayed document refresh cannot replace the next session’s documents', async ({ page }) => {
+  const nextEmail = uniqueEmail('refresh-next');
+  await signUp(page, nextEmail);
+  await add(page, 'Next document', 'finance', 'A different account owns this document.');
+  await openTab(page, 'Account');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await signUp(page, uniqueEmail('refresh-first'));
+  const content = 'This private statement belongs to the first account.';
+  await add(page, 'Private original', 'health', content);
+  await openTab(page, 'Add');
+  const refresh = await holdResponse(page, '/api/documents', 'GET');
+  await page.locator('#title').fill('Private copy');
+  await page.locator('#category').selectOption('health');
+  await page.locator('#content').fill(content);
+  await page.locator('#save-button').click();
+  await refresh.ready;
+  await openTab(page, 'Account');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await page.getByLabel('Email').fill(nextEmail);
+  await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
+  await openTab(page, 'Documents');
+  await expect(page.locator('#document-list')).toContainText('Next document');
+  refresh.release();
+  await expect(page.locator('#save-button')).toBeEnabled();
+  await expect(page.locator('#document-count')).toHaveText('1 document stored');
+  await expect(page.locator('#document-list')).toContainText('Next document');
+  await expect(page.locator('#document-list')).not.toContainText('Private');
+  await expect(page.locator('#status')).not.toContainText('Private original');
+  await openTab(page, 'Ask');
+  await page.locator('#ask-scope-summary').click();
+  await expect(page.locator('#ask-scope')).toContainText('Next document');
+  await expect(page.locator('#ask-scope')).not.toContainText('Private');
+  await refresh.remove();
 });
 
 test('a backup restores into another server, and passkeys are not offered on an IP address', async ({ page }) => {

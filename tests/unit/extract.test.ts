@@ -1,5 +1,5 @@
 import { zipSync, strToU8 } from 'fflate';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { extractText, reflow } from '../../server/src/lib/extract.js';
 import { convertTextFile, FileError, fileKind, rowsToText } from '../../server/src/lib/formats.js';
 import { sampleDocx, sampleImage, samplePdf, sampleZip, scannedPdf } from '../sample-files.js';
@@ -135,6 +135,48 @@ describe('Office files', () => {
       'word/footnotes.xml': '<w:footnotes><w:p><w:t>A footnote.</w:t></w:p></w:footnotes>tail',
     });
     expect((await extractText(withBreaks)).text).toBe('One two\nthree\na b\nA footnote.');
+  });
+
+  it('keeps Word table rows separate even when cells or rows are empty', async () => {
+    const document = sampleDocx(
+      ['Before'],
+      [['Premium', '240'], ['', '100'], ['', ''], ['Excess', '', '200'], ['Only', '']],
+    );
+    expect((await extractText(document)).text).toBe('Before\nPremium; 240\n; 100\nExcess; ; 200\nOnly');
+    const selfClosing = sampleZip({
+      'word/document.xml': '<w:document><w:tbl/><w:tbl><w:tr><w:tc><w:p><w:t>First</w:t></w:p></w:tc></w:tr>' +
+        '<w:tr/><w:tr><w:tc/><w:tc><w:p><w:t>Second</w:t></w:p></w:tc></w:tr></w:tbl></w:document>',
+    });
+    expect((await extractText(selfClosing)).text).toBe('First\n; Second');
+  });
+
+  it('keeps nested table rows separate from their surrounding row', async () => {
+    const paragraph = (text: string): string => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`;
+    const document = sampleZip({
+      'word/document.xml': '<w:document><w:tbl><w:tr><w:tc>' + paragraph('Outer before') +
+        '<w:tbl><w:tr><w:tc>' + paragraph('Nested') + '</w:tc><w:tc>' + paragraph('value') +
+        '</w:tc></w:tr></w:tbl>' + paragraph('Outer after') +
+        '</w:tc><w:tc>' + paragraph('Other') + '</w:tc></w:tr></w:tbl></w:document>',
+    });
+    expect((await extractText(document)).text).toBe('Outer before\nNested; value\nOuter after; Other');
+  });
+
+  it('handles many Word table rows without trimming accumulated text', async () => {
+    const rows = Array.from({ length: 4000 }, (_, index) => [`Label ${index}`, `Value ${index}`]);
+    const document = sampleDocx([], rows);
+    const trimEnd = String.prototype.trimEnd;
+    let longestTrim = 0;
+    const spy = vi.spyOn(String.prototype, 'trimEnd').mockImplementation(function (this: string) {
+      longestTrim = Math.max(longestTrim, this.length);
+      return trimEnd.call(this);
+    });
+    try {
+      const { text } = await extractText(document);
+      expect(text.split('\n')).toEqual(rows.map((row) => row.join('; ')));
+      expect(longestTrim).toBeLessThan(100);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('reads slides in order, then their notes', async () => {

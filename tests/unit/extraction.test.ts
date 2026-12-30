@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Worker } from 'node:worker_threads';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createExtractor } from '../../server/src/lib/extraction.js';
 import { FileError } from '../../server/src/lib/formats.js';
 
@@ -32,6 +33,7 @@ describe('extraction worker', () => {
   });
 
   afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterEach(() => vi.restoreAllMocks());
 
   it('reads at most two files at once', async () => {
     const extract = createExtractor(10_000, url);
@@ -52,5 +54,53 @@ describe('extraction worker', () => {
 
   it('stops a file that takes too long', async () => {
     await expect(createExtractor(200, url)(Uint8Array.of(4))).rejects.toThrow('took too long to read');
+  });
+
+  it('retains slots until termination completes', async () => {
+    const terminate = Worker.prototype.terminate;
+    const workers: Worker[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const spy = vi.spyOn(Worker.prototype, 'terminate').mockImplementation(function (this: Worker) {
+      workers.push(this);
+      return terminate.call(this).then(async (code) => {
+        await gate;
+        return code;
+      });
+    });
+    const extract = createExtractor(10_000, url);
+    const results = Promise.all(Array.from({ length: 3 }, () => extract(Uint8Array.of(0))));
+    await vi.waitFor(() => expect(workers).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(spy).toHaveBeenCalledTimes(2);
+    release();
+    expect(await results).toHaveLength(3);
+    expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not release slots after termination fails until the workers exit', async () => {
+    const terminate = Worker.prototype.terminate;
+    const workers: Worker[] = [];
+    const spy = vi.spyOn(Worker.prototype, 'terminate').mockImplementation(function (this: Worker) {
+      workers.push(this);
+      return Promise.reject(new Error('termination failed'));
+    });
+    const extract = createExtractor(100, url);
+    const results = Promise.allSettled(Array.from({ length: 3 }, () => extract(Uint8Array.of(4))));
+    await vi.waitFor(() => expect(workers).toHaveLength(2));
+    workers[0].emit('message', { text: 'late', source: 'pdf' });
+    workers[0].emit('error', new Error('late'));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(spy).toHaveBeenCalledTimes(2);
+    await Promise.all(workers.slice().map((worker) => terminate.call(worker)));
+    await vi.waitFor(() => expect(workers).toHaveLength(3));
+    await terminate.call(workers[2]);
+    const settled = await results;
+    expect(settled.map((result) => result.status)).toEqual(['rejected', 'rejected', 'rejected']);
+    expect(settled[0]).toMatchObject({ reason: { message: expect.stringContaining('took too long') } });
+  });
+
+  it('rejects if a worker exits without reporting a result', async () => {
+    await expect(createExtractor(10_000, url)(Uint8Array.of(5))).rejects.toThrow('That file could not be read');
   });
 });

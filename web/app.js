@@ -343,7 +343,11 @@ function applyDocumentCount(count) {
 }
 
 async function refreshDocuments() {
+  const token = state.csrfToken;
   const { documents } = await api('/api/documents');
+  if (state.csrfToken !== token) {
+    return;
+  }
   state.documents = documents;
   applyDocumentCount(documents.length);
   renderDocuments();
@@ -1767,6 +1771,7 @@ function wire() {
   $('upload-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const submit = $('save-button');
+    const sessionToken = state.csrfToken;
     guard(() =>
       busy(submit, 'Saving…', async () => {
         const integration = selectedIntegration();
@@ -1780,17 +1785,24 @@ function wire() {
         }
         const path = integration ? `/api/integrations/${integration.id}/import` : '/api/documents';
         const { duplicates } = await api(path, { method: 'POST', form });
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
         $('upload-form').reset();
         applySource();
         // A filter left on from earlier could hide the document just stored.
         clearDocumentFilters();
         await refreshDocuments();
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
         navigate('documents');
         setStatus(
           (integration ? `Imported from ${integration.label} and encrypted.` : 'Document stored and encrypted.') +
             duplicateNote(duplicates),
         );
       }),
+      sessionToken,
     );
   });
 

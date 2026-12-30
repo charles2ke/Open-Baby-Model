@@ -227,27 +227,42 @@ function attribute(attributes: string, name: string): string | undefined {
  * becomes a single line, so that a value stays with the label beside it.
  */
 function paragraphs(xml: string): string {
-  let text = '';
+  const lines: string[] = [];
+  let line: string[] = [];
+  let cell: string[] = [];
   let inText = false;
   let tables = 0;
+  const endLine = (row = false): void => {
+    const text = [...line, ...cell].join('');
+    lines.push(row ? text.replace(/[;\s]+$/, '') : text);
+    line = [];
+    cell = [];
+  };
   for (const { name, kind, value } of xmlTokens(xml)) {
     if (kind === 'text') {
-      text += inText ? value : '';
+      if (inText) cell.push(value);
     } else if (name === 't') {
       inText = kind === 'open';
     } else if (name === 'tbl') {
-      tables += kind === 'open' ? 1 : -1;
+      if (kind === 'open') tables += 1;
+      else if (kind === 'close') tables -= 1;
     } else if (name === 'tab' || name === 'br' || name === 'cr') {
-      text += name === 'tab' || tables > 0 ? ' ' : '\n';
+      if (name === 'tab' || tables > 0) cell.push(' ');
+      else endLine();
     } else if (kind === 'close' && name === 'p') {
-      text += tables > 0 ? ' ' : '\n';
-    } else if (kind === 'close' && name === 'tc') {
-      text = `${text.trimEnd()}; `;
-    } else if (kind === 'close' && name === 'tr') {
-      text = `${text.replace(/[;\s]+$/, '')}\n`;
+      if (tables > 0) cell.push(' ');
+      else endLine();
+    } else if (kind !== 'open' && name === 'tc') {
+      line.push(cell.join('').trimEnd(), '; ');
+      cell = [];
+    } else if (kind === 'open' && name === 'tr' && tables > 1 && (line.length || cell.length)) {
+      endLine(true);
+    } else if (kind !== 'open' && name === 'tr') {
+      endLine(true);
     }
   }
-  return text
+  endLine();
+  return lines.join('\n')
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean)

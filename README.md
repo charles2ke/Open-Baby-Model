@@ -147,7 +147,9 @@ can read a chunk that belongs to another account.
 - **Dates to act on** — lists the expiry, renewal and due dates your documents
   state, each with its sentence. Nothing is sent to remind you.
 - **Repeats pointed out** — adding a document that repeats another one, or most
-  of it, says so. Both are kept; versions of a document are not tracked.
+  of it, says so. Both are kept; versions of a document are not tracked. To
+  bound the work, the check examines at most 100 recent documents and 5,242,880
+  UTF-16 code units of their text; an added document over that size is not checked.
 - **[Two-step sign-in](#two-step-sign-in)** — authenticator app codes, passkeys
   and recovery codes.
 - **[Encrypted backup](#backup-and-restore)** — download the vault sealed with a

@@ -29,10 +29,20 @@ export function createExtractor(timeoutMs: number, workerUrl = WORKER_URL): Extr
         stdout: true,
         stderr: true,
       });
+      let completed = false;
+      let markExited!: () => void;
+      const exited = new Promise<void>((resolveExit) => {
+        markExited = resolveExit;
+      });
       const finish = (settle: () => void): void => {
+        if (completed) return;
+        completed = true;
         clearTimeout(timer);
-        void worker.terminate();
-        settle();
+        // A failed termination is not proof that the worker has stopped.
+        void Promise.resolve()
+          .then(() => worker.terminate())
+          .catch(() => exited)
+          .then(settle);
       };
       const timer = setTimeout(
         () => finish(() => reject(new FileError('That file took too long to read. Split it into smaller files.'))),
@@ -46,6 +56,10 @@ export function createExtractor(timeoutMs: number, workerUrl = WORKER_URL): Extr
         ),
       );
       worker.once('error', () => finish(() => reject(new FileError('That file could not be read'))));
+      worker.once('exit', () => {
+        markExited();
+        finish(() => reject(new FileError('That file could not be read')));
+      });
     });
 
   return async (data) => {
