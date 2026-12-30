@@ -1,5 +1,7 @@
 # baby-model
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-charles2ke-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/charles2ke)
+
 A model that only knows **your** data.
 
 [![CI](https://github.com/charles2ke/baby-model/actions/workflows/ci.yml/badge.svg)](https://github.com/charles2ke/baby-model/actions/workflows/ci.yml)
