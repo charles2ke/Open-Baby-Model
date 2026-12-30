@@ -59,7 +59,7 @@ function isArtifact(value: string): boolean {
 
 const citationSchema = z.object({
   documentId: id,
-  documentTitle: text,
+  documentTitle: z.string(),
   category: text,
   position: z.number().int().nonnegative(),
   page: id.optional(),
