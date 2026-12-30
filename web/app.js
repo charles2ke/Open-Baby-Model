@@ -155,12 +155,14 @@ function download(blob, name) {
  * action started on is captured up front and handed to the action, so slow
  * requests report on the page that initiated them or not at all.
  */
-async function guard(action) {
+async function guard(action, sessionToken) {
   const origin = currentRoute();
   try {
     await action(origin);
   } catch (error) {
-    setStatus(error.message, true, origin);
+    if (sessionToken === undefined || state.csrfToken === sessionToken) {
+      setStatus(error.message, true, origin);
+    }
   }
 }
 
@@ -1106,7 +1108,11 @@ function closeModel() {
 
 /** Says how many other devices or browsers are signed in to the account. */
 async function refreshSessions() {
+  const token = state.csrfToken;
   const { others } = await api('/api/account/sessions');
+  if (state.csrfToken !== token) {
+    return;
+  }
   $('sessions-summary').textContent =
     others === 0
       ? 'No other session is signed in to your account.'
@@ -1545,10 +1551,13 @@ async function refreshSecurity() {
         if (!$('security-form').reportValidity()) {
           return;
         }
-        guard((origin) =>
-          busy(remove, 'Working…', () =>
-            changeSecurity(`passkey-remove:${passkey.id}`, $('security-password').value, origin),
-          ),
+        const sessionToken = state.csrfToken;
+        guard(
+          (origin) =>
+            busy(remove, 'Working…', () =>
+              changeSecurity(`passkey-remove:${passkey.id}`, $('security-password').value, origin, sessionToken),
+            ),
+          sessionToken,
         );
       });
       item.append(label, remove);
@@ -1564,7 +1573,10 @@ function showRecoveryCodes(codes) {
 }
 
 /** Reports a second step just added, with the recovery codes that come with the first one. */
-function secondStepAdded(what, { signedOutSessions, recoveryCodes }, origin) {
+function secondStepAdded(what, { signedOutSessions, recoveryCodes }, origin, sessionToken) {
+  if (state.csrfToken !== sessionToken) {
+    return;
+  }
   if (recoveryCodes && currentRoute() === origin) {
     showRecoveryCodes(recoveryCodes);
   }
@@ -1573,12 +1585,15 @@ function secondStepAdded(what, { signedOutSessions, recoveryCodes }, origin) {
 }
 
 /** What each button of the security form does once the password is given. */
-async function changeSecurity(action, password, origin) {
+async function changeSecurity(action, password, origin, sessionToken) {
+  if (state.csrfToken !== sessionToken) {
+    return;
+  }
   const [name, id] = action.split(':');
   const body = { password };
   if (name === 'totp') {
     const { secret, qr } = await api('/api/account/totp/setup', { method: 'POST', body });
-    if (currentRoute() !== origin) {
+    if (state.csrfToken !== sessionToken || currentRoute() !== origin) {
       return;
     }
     $('totp-qr').src = qr;
@@ -1589,6 +1604,9 @@ async function changeSecurity(action, password, origin) {
   }
   if (name === 'codes') {
     const { recoveryCodes } = await api('/api/account/recovery-codes', { method: 'POST', body });
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
     if (currentRoute() === origin) {
       showRecoveryCodes(recoveryCodes);
     }
@@ -1596,18 +1614,39 @@ async function changeSecurity(action, password, origin) {
   } else if (name === 'passkey') {
     const passkeyName = $('passkey-name').value.trim() || 'My passkey';
     const options = await api('/api/account/passkeys/options', { method: 'POST', body });
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
     const response = await createPasskey(options);
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
     const added = await api('/api/account/passkeys', { method: 'POST', body: { name: passkeyName, response } });
-    secondStepAdded('Passkey added', added, origin);
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
+    secondStepAdded('Passkey added', added, origin, sessionToken);
   } else if (name === 'totp-remove') {
     await api('/api/account/totp', { method: 'DELETE', body });
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
     setStatus('Authenticator app removed.', false, origin);
   } else {
     await api(`/api/account/passkeys/${id}`, { method: 'DELETE', body });
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
     setStatus('Passkey removed.', false, origin);
+  }
+  if (state.csrfToken !== sessionToken) {
+    return;
   }
   $('security-password').value = '';
   await refreshSecurity();
+  if (state.csrfToken !== sessionToken) {
+    return;
+  }
   await refreshSessions();
 }
 
@@ -1926,21 +1965,35 @@ function wire() {
   $('security-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const button = event.submitter ?? $('totp-setup-button');
-    guard((origin) =>
-      busy(button, 'Working…', () => changeSecurity(button.value, $('security-password').value, origin)),
+    const sessionToken = state.csrfToken;
+    guard(
+      (origin) =>
+        busy(button, 'Working…', () =>
+          changeSecurity(button.value, $('security-password').value, origin, sessionToken),
+        ),
+      sessionToken,
     );
   });
 
   $('totp-form').addEventListener('submit', (event) => {
     event.preventDefault();
-    guard((origin) =>
-      busy($('totp-enable-button'), 'Turning on…', async () => {
-        const added = await api('/api/account/totp/enable', { method: 'POST', body: { code: $('totp-code').value } });
-        clearSecurityForms();
-        secondStepAdded('Two-step sign-in is on', added, origin);
-        await refreshSecurity();
-        await refreshSessions();
-      }),
+    const sessionToken = state.csrfToken;
+    guard(
+      (origin) =>
+        busy($('totp-enable-button'), 'Turning on…', async () => {
+          const added = await api('/api/account/totp/enable', { method: 'POST', body: { code: $('totp-code').value } });
+          if (state.csrfToken !== sessionToken) {
+            return;
+          }
+          clearSecurityForms();
+          secondStepAdded('Two-step sign-in is on', added, origin, sessionToken);
+          await refreshSecurity();
+          if (state.csrfToken !== sessionToken) {
+            return;
+          }
+          await refreshSessions();
+        }),
+      sessionToken,
     );
   });
 

@@ -323,6 +323,11 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
     next();
   }
 
+  function hasCurrentAccountSession(token: string, userId: number): boolean {
+    const session = store.getSession(token);
+    return session?.userId === userId && store.getUserById(userId) !== undefined;
+  }
+
   // Also checks the database, so that a load balancer or orchestrator stops
   // routing to an instance that can no longer read or write it.
   app.get('/api/health', (_req, res) => {
@@ -466,7 +471,7 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
             return;
           }
           ({ text: content, source } = await extract(buffer));
-          if (!store.getUserById(user.id)) {
+          if (!hasCurrentAccountSession(req.sessionToken as string, user.id)) {
             res.status(401).json({ error: 'Authentication required' });
             return;
           }
@@ -848,6 +853,10 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
     }
     const user = req.user as UserRow;
     const backup = await sealBackup(store.backupContent(user), parsed.data.passphrase, config.maxBackupBytes);
+    if (!hasCurrentAccountSession(req.sessionToken as string, user.id)) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
     store.audit(user.id, 'account.backup');
     res.attachment(`baby-model-${new Date().toISOString().slice(0, 10)}.bmbackup`);
     res.type('application/octet-stream').send(backup);
@@ -866,7 +875,7 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
       }
       const user = req.user as UserRow;
       const backup = await openBackup(req.file.buffer, parsed.data.passphrase, config.maxBackupBytes);
-      if (!store.getUserById(user.id)) {
+      if (!hasCurrentAccountSession(req.sessionToken as string, user.id)) {
         res.status(401).json({ error: 'Authentication required' });
         return;
       }

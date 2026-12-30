@@ -54,6 +54,42 @@ async function shot(page: Page, name: string): Promise<void> {
   await page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true, animations: 'disabled' });
 }
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
+async function holdResponse(page: Page, path: string) {
+  const pattern = `**${path}`;
+  const fetched = deferred();
+  const release = deferred();
+  await page.route(pattern, async (route) => {
+    const response = await route.fetch();
+    fetched.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  return {
+    ready: fetched.promise,
+    release: release.resolve,
+    remove: () => page.unroute(pattern),
+  };
+}
+
+async function enableAuthenticator(page: Page): Promise<string> {
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Set up authenticator app' }).click();
+  await expect(page.locator('#totp-secret')).not.toBeEmpty();
+  const secret = ((await page.locator('#totp-secret').textContent()) ?? '').replace(/\s/g, '');
+  await page.getByLabel('Code from the app').fill(totpCode(secret));
+  await page.getByRole('button', { name: 'Turn on' }).click();
+  await expect(page.locator('#recovery-codes li')).toHaveCount(10);
+  return secret;
+}
+
 test('a PDF, a Word document and a scan are read here, and answers cite their page', async ({ page }) => {
   await signUp(page, uniqueEmail('files'));
   await add(page, 'Home insurance', 'finance', {
@@ -294,6 +330,86 @@ test('an authenticator app, a passkey and recovery codes sign in, and a password
   await page.getByLabel('Confirm with your password').fill(PASSWORD);
   await page.getByRole('button', { name: 'Remove passkey My passkey' }).click();
   await expect(page.locator('#security-summary')).toContainText('Off:');
+});
+
+test('delayed security actions stay scoped to the session that started them', async ({ page }) => {
+  test.setTimeout(120_000);
+  const devtools = await page.context().newCDPSession(page);
+  await devtools.send('WebAuthn.enable');
+  await devtools.send('WebAuthn.addVirtualAuthenticator', {
+    options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true },
+  });
+
+  await signUp(page, uniqueEmail('delayed-security-a'), LOCALHOST);
+  await openTab(page, 'Account');
+  const setup = await holdResponse(page, '/api/account/totp/setup');
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Set up authenticator app' }).click();
+  await setup.ready;
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await signUp(page, uniqueEmail('delayed-security-b'), LOCALHOST);
+  await openTab(page, 'Account');
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  setup.release();
+  await expect(page.locator('#totp-form')).toBeHidden();
+  await expect(page.locator('#totp-secret')).toBeEmpty();
+  await expect(page.locator('#security-password')).toHaveValue(PASSWORD);
+  await setup.remove();
+
+  await page.getByRole('button', { name: 'Set up authenticator app' }).click();
+  await expect(page.locator('#totp-secret')).not.toBeEmpty();
+  const configuredSecret = ((await page.locator('#totp-secret').textContent()) ?? '').replace(/\s/g, '');
+  const enable = await holdResponse(page, '/api/account/totp/enable');
+  await page.getByLabel('Code from the app').fill(totpCode(configuredSecret));
+  await page.getByRole('button', { name: 'Turn on' }).click();
+  await enable.ready;
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await signUp(page, uniqueEmail('delayed-security-c'), LOCALHOST);
+  await openTab(page, 'Account');
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  enable.release();
+  await expect(page.locator('#recovery-codes')).toBeEmpty();
+  await expect(page.locator('#security-password')).toHaveValue(PASSWORD);
+  await expect(page.locator('#status')).not.toContainText('Two-step sign-in is on');
+  await enable.remove();
+
+  await enableAuthenticator(page);
+  const recoveryCodes = await holdResponse(page, '/api/account/recovery-codes');
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'New recovery codes' }).click();
+  await recoveryCodes.ready;
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await signUp(page, uniqueEmail('delayed-security-d'), LOCALHOST);
+  await openTab(page, 'Account');
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  recoveryCodes.release();
+  await expect(page.locator('#recovery-codes')).toBeEmpty();
+  await expect(page.locator('#security-password')).toHaveValue(PASSWORD);
+  await recoveryCodes.remove();
+
+  const options = await holdResponse(page, '/api/account/passkeys/options');
+  let passkeyRegistrations = 0;
+  page.on('request', (request) => {
+    if (request.url().endsWith('/api/account/passkeys') && request.method() === 'POST') {
+      passkeyRegistrations += 1;
+    }
+  });
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Add a passkey' }).click();
+  await options.ready;
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await signUp(page, uniqueEmail('delayed-security-e'), LOCALHOST);
+  await openTab(page, 'Account');
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  options.release();
+  await expect(page.locator('#passkey-add-button')).toBeEnabled();
+  expect(passkeyRegistrations).toBe(0);
+  await expect(page.locator('#recovery-codes')).toBeEmpty();
+  await options.remove();
 });
 
 test('a backup restores into another server, and passkeys are not offered on an IP address', async ({ page }) => {

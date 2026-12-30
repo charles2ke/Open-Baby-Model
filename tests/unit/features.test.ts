@@ -94,6 +94,27 @@ describe('files, search, notes and backups', () => {
         .expect(401);
     });
 
+    it('does not store a file if its session is revoked while it is read', async () => {
+      let sessionToken = '';
+      const slow = createApp({
+        config: testConfig(),
+        db: openDatabase(':memory:'),
+        extract: async () => {
+          const { store } = slow.locals as { store: Store };
+          store.deleteSession(sessionToken);
+          return { text: 'late', source: 'pdf' };
+        },
+      });
+      const owner = await register(slow, 'revoked@example.com');
+      sessionToken = owner.cookie.slice(owner.cookie.indexOf('=') + 1);
+      await authed(slow, 'post', '/api/documents', owner)
+        .field('category', 'finance')
+        .attach('file', samplePdf([['x']]), 'x.pdf')
+        .expect(401);
+      const { db: slowDb } = slow.locals as { db: Db };
+      expect(slowDb.prepare('SELECT COUNT(*) AS count FROM documents').get()).toEqual({ count: 0 });
+    });
+
     it('reports earlier versions of a document to its owner only', async () => {
       const statement = 'On 1 May the water bill of 30 pounds was paid. On 2 May the rent of 900 pounds was paid.';
       const id = await add('May', 'finance', statement);
@@ -305,6 +326,24 @@ describe('files, search, notes and backups', () => {
       expect((await authed(app, 'get', '/api/documents', eve)).body.documents).toEqual([]);
     });
 
+    it.each(['session', 'account'] as const)(
+      'does not send a backup when its %s is no longer valid after sealing',
+      async (invalidated) => {
+        await add('Home', 'finance', 'The premium is 240 pounds.');
+        const { store } = app.locals as { store: Store };
+        if (invalidated === 'session') {
+          const real = store.getSession.bind(store);
+          vi.spyOn(store, 'getSession').mockImplementationOnce(real).mockReturnValueOnce(undefined);
+        } else {
+          const real = store.getUserById.bind(store);
+          vi.spyOn(store, 'getUserById').mockImplementationOnce(real).mockReturnValueOnce(undefined);
+        }
+
+        const response = await backUp().expect(401);
+        expect(response.headers['content-disposition']).toBeUndefined();
+      },
+    );
+
     it('does not restore into an account erased meanwhile', async () => {
       await add('Home', 'finance', 'The premium is 240 pounds.');
       const file = (await backUp()).body as Buffer;
@@ -312,6 +351,17 @@ describe('files, search, notes and backups', () => {
       const real = store.getUserById.bind(store);
       // Found when the request arrives, and gone once the backup has been opened.
       vi.spyOn(store, 'getUserById').mockImplementationOnce(real).mockReturnValueOnce(undefined);
+      await restore(app, eve, file).expect(401);
+      expect((await authed(app, 'get', '/api/documents', eve)).body.documents).toEqual([]);
+    });
+
+    it('does not restore if the initiating session is revoked while the backup is opened', async () => {
+      await add('Home', 'finance', 'The premium is 240 pounds.');
+      const file = (await backUp()).body as Buffer;
+      const { store } = app.locals as { store: Store };
+      const real = store.getSession.bind(store);
+      vi.spyOn(store, 'getSession').mockImplementationOnce(real).mockReturnValueOnce(undefined);
+
       await restore(app, eve, file).expect(401);
       expect((await authed(app, 'get', '/api/documents', eve)).body.documents).toEqual([]);
     });
