@@ -273,6 +273,145 @@ describe('Office files', () => {
     ).toEqual({ text: 'Slide 1\nFirst\nSlide 2\nLast\nSay hello', source: 'pptx' });
   });
 
+  it('reads presentation slides in slide-list relationship order', async () => {
+    const slide = (text: string): string => `<p:sld><a:p><a:t>${text}</a:t></a:p></p:sld>`;
+    expect(
+      await extractText(
+        sampleZip({
+          'ppt/presentation.xml':
+            '<p:presentation><p:sldIdLst><p:sldId r:id="rId1"/><p:sldId r:id="rId2"/></p:sldIdLst></p:presentation>',
+          'ppt/_rels/presentation.xml.rels':
+            '<Relationships>' +
+            '<Relationship Id="master" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>' +
+            '<Relationship Id="theme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>' +
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/ppt/slides/slide10.xml"/>' +
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>' +
+            '</Relationships>',
+          'ppt/slides/slide10.xml': slide('First in presentation'),
+          'ppt/slides/slide2.xml': slide('Second in presentation'),
+        }),
+      ),
+    ).toEqual({ text: 'Slide 1\nFirst in presentation\nSlide 2\nSecond in presentation', source: 'pptx' });
+  });
+
+  it('reads slide filenames that do not contain numbers when relationships name them', async () => {
+    const slide = (text: string): string => `<p:sld><a:p><a:t>${text}</a:t></a:p></p:sld>`;
+    expect(
+      await extractText(
+        sampleZip({
+          'ppt/presentation.xml':
+            '<p:presentation><p:sldIdLst><p:sldId r:id="rId1"/></p:sldIdLst></p:presentation>',
+          'ppt/_rels/presentation.xml.rels':
+            '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/title.xml"/></Relationships>',
+          'ppt/slides/title.xml': slide('Arbitrary name'),
+        }),
+      ),
+    ).toEqual({ text: 'Slide 1\nArbitrary name', source: 'pptx' });
+  });
+
+  it('rejects malformed or partially resolved presentation metadata instead of guessing slide order', async () => {
+    const slide = (text: string): string => `<p:sld><a:p><a:t>${text}</a:t></a:p></p:sld>`;
+    const malformed = sampleZip({
+      'ppt/presentation.xml':
+        '<p:presentation><p:sldIdLst><p:sldId r:id="bad"/><p:sldId r:id="outside"/></p:sldIdLst></p:presentation>',
+      'ppt/_rels/presentation.xml.rels':
+        '<Relationships>' +
+        '<Relationship Id="bad" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slide10.xml"/>' +
+        '<Relationship Id="outside" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/outside.xml" TargetMode="External"/>' +
+        '</Relationships>',
+      'ppt/slides/slide10.xml': slide('Last'),
+      'ppt/slides/slide2.xml': slide('First'),
+    });
+    await expect(extractText(malformed)).rejects.toThrow('That presentation could not be read');
+
+    for (const target of ['slides\\bad.xml', 'slides/bad.xml?query']) {
+      await expect(
+        extractText(sampleZip({
+          'ppt/presentation.xml':
+            '<p:presentation><p:sldIdLst><p:sldId r:id="rId1"/></p:sldIdLst></p:presentation>',
+          'ppt/_rels/presentation.xml.rels':
+            '<Relationships>' +
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/only.xml"/>' +
+            `<Relationship Id="bad" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="${target}"/>` +
+            '</Relationships>',
+          'ppt/slides/only.xml': slide('Only'),
+        })),
+      ).rejects.toThrow('That presentation could not be read');
+    }
+
+    await expect(
+      extractText(sampleZip({
+        'ppt/presentation.xml':
+          '<p:presentation><p:sldIdLst><p:sldId r:id="rId1"/><p:sldId r:id="missing"/></p:sldIdLst></p:presentation>',
+        'ppt/_rels/presentation.xml.rels':
+          '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/only.xml"/></Relationships>',
+        'ppt/slides/only.xml': slide('Only'),
+      })),
+    ).rejects.toThrow('That presentation could not be read');
+
+    await expect(
+      extractText(sampleZip({
+        'ppt/presentation.xml':
+          '<p:presentation><p:sldIdLst><p:sldId r:id="rId1"/></p:sldIdLst></p:presentation>',
+        'ppt/slides/only.xml': slide('Unlisted relationship file'),
+      })),
+    ).rejects.toThrow('That presentation could not be read');
+  });
+
+  it('rejects invalid slide relationship targets and duplicate relationship IDs', async () => {
+    const type = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide';
+    const valid = `<Relationship Id="slide" Type="${type}" Target="slides/one.xml"/>`;
+    const badRelationships = [
+      `<Relationship Type="${type}" Target="slides/one.xml"/>`,
+      `<Relationship Id="bad" Type="${type}"/>`,
+      valid,
+      ...['bad%ZZ.xml', '#fragment', '%5Cbad.xml', 'bad%3Fquery.xml', '%00bad.xml', '%2F%2Fhost/file.xml', '/..', '/../../bad.xml'].map(
+        (target) => `<Relationship Id="bad" Type="${type}" Target="${target}"/>`,
+      ),
+    ];
+    for (const bad of badRelationships) {
+      await expect(extractText(sampleZip({
+        'ppt/presentation.xml': '<p:presentation><p:sldIdLst><p:sldId r:id="slide"/></p:sldIdLst></p:presentation>',
+        'ppt/_rels/presentation.xml.rels': `<Relationships>${valid}${bad}</Relationships>`,
+        'ppt/slides/one.xml': '<p:sld><a:p><a:t>One</a:t></a:p></p:sld>',
+      }))).rejects.toThrow('That presentation could not be read');
+    }
+  });
+
+  it('rejects missing or duplicated slide references and missing slide parts', async () => {
+    const type = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide';
+    const relationship = `<Relationship Id="slide" Type="${type}" Target="slides/one.xml"/>`;
+    const slides = {
+      'ppt/slides/one.xml': '<p:sld><a:p><a:t>One</a:t></a:p></p:sld>',
+    };
+    for (const list of ['', '<p:sldId/>', '<p:sldId r:id="slide"/><p:sldId r:id="slide"/>']) {
+      await expect(extractText(sampleZip({
+        'ppt/presentation.xml': `<p:presentation><p:sldIdLst>${list}</p:sldIdLst></p:presentation>`,
+        'ppt/_rels/presentation.xml.rels': `<Relationships>${relationship}</Relationships>`,
+        ...slides,
+      }))).rejects.toThrow('That presentation could not be read');
+    }
+    await expect(extractText(sampleZip({
+      'ppt/presentation.xml': '<p:presentation><p:sldIdLst><p:sldId r:id="slide"/></p:sldIdLst></p:presentation>',
+      'ppt/_rels/presentation.xml.rels': `<Relationships>${relationship}</Relationships>`,
+    }))).rejects.toThrow('That presentation could not be read');
+    await expect(extractText(sampleZip({
+      'ppt/_rels/presentation.xml.rels': `<Relationships>${relationship}</Relationships>`,
+      ...slides,
+    }))).rejects.toThrow('That presentation could not be read');
+  });
+
+  it('accepts explicitly closed slide references and relationship elements', async () => {
+    const presentation = sampleZip({
+      'ppt/presentation.xml':
+        '<p:presentation><p:sldIdLst><p:sldId r:id="slide"></p:sldId></p:sldIdLst></p:presentation>',
+      'ppt/_rels/presentation.xml.rels':
+        '<Relationships><Relationship/><Relationship Id="slide" Type="urn:office/slide" Target="slides/one.xml"></Relationship></Relationships>',
+      'ppt/slides/one.xml': '<p:sld><a:p><a:t>One</a:t></a:p></p:sld>',
+    });
+    expect(await extractText(presentation)).toEqual({ text: 'Slide 1\nOne', source: 'pptx' });
+  });
+
   it('reads the sheets of a workbook with names, dates and shared strings', async () => {
     const workbook = (date1904: string): Buffer =>
       sampleZip({
@@ -294,10 +433,8 @@ describe('Office files', () => {
     const { text, source } = await extractText(workbook(''));
     expect(source).toBe('xlsx');
     expect(text).toBe(
-      'Sheet Policies\nHome; 2025-01-01; yes; no\n2025-01-01 12:00; 7; 1e+300\nSheet 2\nAlone'.replace(
-        'Home;',
-        'Policy; Ends; Paid; Late; Far\nHome;',
-      ),
+      'Sheet Policies\nPolicy; Ends; Paid; Late; [column 27] Far\nHome; 2025-01-01; yes; no\n' +
+        '[column 2] 2025-01-01 12:00; 7; 1e+300\nSheet 2\nAlone',
     );
     expect((await extractText(workbook('date1904="1"'))).text).toContain('2029-01-02');
   });

@@ -90,6 +90,7 @@ export function appendRowsToText(output: BoundedText, rows: string[][]): boolean
     if (!isFilled(row)) continue;
     if (emitted) output.append('\n');
     let first = true;
+    let previousColumn = -1;
     row.forEach((raw, index) => {
       const cell = normalise(raw);
       if (!cell) return;
@@ -98,8 +99,11 @@ export function appendRowsToText(output: BoundedText, rows: string[][]): boolean
       if (labelled && header[index]) {
         output.append(normalise(header[index] as string));
         output.append(': ');
+      } else if (index > previousColumn + 1) {
+        output.append(`[column ${index + 1}] `);
       }
       output.append(cell);
+      previousColumn = index;
     });
     emitted = true;
   }

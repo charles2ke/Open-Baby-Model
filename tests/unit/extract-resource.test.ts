@@ -25,7 +25,7 @@ describe('Office extraction resources', () => {
     const workbook = sampleZip({ 'xl/worksheets/sheet1.xml': `<worksheet>${row.repeat(2000)}</worksheet>` });
     const spy = vi.spyOn(Array, 'from');
     try {
-      expect((await extractText(workbook)).text).toBe(`Sheet 1\n${Array(2000).fill('x').join('\n')}`);
+      expect((await extractText(workbook)).text).toBe(`Sheet 1\n${Array(2000).fill('[column 16384] x').join('\n')}`);
       expect(spy.mock.calls.filter(([value]) => Array.isArray(value) && value.length === 16384)).toHaveLength(0);
     } finally {
       spy.mockRestore();
@@ -44,7 +44,7 @@ describe('Office extraction resources', () => {
         '</worksheet>',
     });
     expect(await extractText(workbook)).toEqual({
-      text: 'Sheet 1\nName; Extra\nAda; new; implicit\nSheet 2\nName: one; Value: two; extra',
+      text: 'Sheet 1\nName; [column 3] Extra\nAda; [column 3] new; implicit\nSheet 2\nName: one; Value: two; [column 4] extra',
       source: 'xlsx',
     });
   });

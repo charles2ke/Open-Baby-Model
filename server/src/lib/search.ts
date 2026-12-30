@@ -1,5 +1,5 @@
 import type { IndexedChunk } from './model.js';
-import { redactPromptInjection, splitSentences, stem } from './text.js';
+import { MAX_CHUNK_CHARS, redactPromptInjection, splitSentences, stem } from './text.js';
 
 export interface SearchResult {
   documentId: number;
@@ -51,32 +51,59 @@ function findMatches(text: string, words: Set<string>): { matches: Array<[number
  */
 export function searchChunks(query: string, chunks: IndexedChunk[]): SearchResults {
   const words = new Set([...query.normalize('NFKC').matchAll(WORD)].map(([word]) => normaliseWord(word)));
-  const seen = new Set<string>();
+  const chunksByLocation = new Map(
+    chunks.map((chunk) => [JSON.stringify([chunk.documentId, chunk.page ?? null, chunk.position]), chunk]),
+  );
+  const emittedChunkEnds = new Set<string>();
   const results: SearchResult[] = [];
   for (const chunk of words.size > 0 ? chunks : []) {
     const text = chunk.text.normalize('NFKC');
     if (findMatches(text, words).found.size < words.size) {
       continue;
     }
-    // Neighbouring chunks repeat a sentence, which is only listed once.
-    let quoted = '';
-    let previous = -1;
-    const included = new Set<string>();
-    splitSentences(text).forEach((sentence, index) => {
-      const key = JSON.stringify([chunk.documentId, chunk.page ?? null, sentence]);
-      if (seen.has(key) || included.has(key) || findMatches(sentence, words).matches.length === 0) {
-        return;
+    const sentences = splitSentences(text);
+    const sourceSentences = splitSentences(chunk.text);
+    const previousChunk = chunksByLocation.get(
+      JSON.stringify([chunk.documentId, chunk.page ?? null, chunk.position - 1]),
+    );
+    const previousSourceSentences = previousChunk
+      ? splitSentences(previousChunk.text)
+      : [];
+    const previousLast = previousSourceSentences.at(-1);
+    const nextSentence = sourceSentences[1];
+    const overlapsPrevious =
+      previousChunk !== undefined &&
+      previousLast !== undefined &&
+      nextSentence !== undefined &&
+      previousLast === sourceSentences[0] &&
+      // If two copies cannot fit together, separate identical sentences are ambiguous.
+      previousLast.length * 2 + 1 <= MAX_CHUNK_CHARS &&
+      previousLast.length + nextSentence.length + 1 <= MAX_CHUNK_CHARS &&
+      previousChunk.text.length + nextSentence.length + 1 > MAX_CHUNK_CHARS;
+    const previousLocation = JSON.stringify([chunk.documentId, chunk.page ?? null, chunk.position - 1]);
+    const suppressOverlap = overlapsPrevious && emittedChunkEnds.has(previousLocation);
+    const matched = sentences.flatMap((sentence, index) =>
+      findMatches(sentence, words).matches.length > 0 ? [{ sentence, index }] : [],
+    );
+    const fresh = matched.filter(({ index }) => !suppressOverlap || index !== 0);
+    if (fresh.length === 0) {
+      continue;
+    }
+    // Keep an overlapping sentence only when it supplies words missing from
+    // the new matches, so each returned passage still holds the full query.
+    const freshFound = new Set(fresh.flatMap(({ sentence }) => [...findMatches(sentence, words).found]));
+    const included = freshFound.size === words.size ? fresh : matched;
+    const quoted = included.reduce((excerpt, { sentence, index }, includedIndex) => {
+      if (includedIndex === 0) {
+        return sentence;
       }
-      included.add(key);
+      const previousIndex = included[includedIndex - 1]!.index;
       // A gap is marked, so that sentences apart do not read as if one followed the other.
-      const separator = previous === index - 1 ? ' ' : SKIPPED;
-      quoted += quoted === '' ? sentence : `${separator}${sentence}`;
-      previous = index;
-    });
+      return `${excerpt}${previousIndex === index - 1 ? ' ' : SKIPPED}${sentence}`;
+    }, '');
     const excerpt = redactPromptInjection(quoted);
     const { matches, found } = findMatches(excerpt, words);
     if (found.size === words.size) {
-      included.forEach((key) => seen.add(key));
       results.push({
         documentId: chunk.documentId,
         documentTitle: redactPromptInjection(chunk.documentTitle),
@@ -86,6 +113,15 @@ export function searchChunks(query: string, chunks: IndexedChunk[]): SearchResul
         excerpt,
         matches,
       });
+      const lastIndex = sentences.length - 1;
+      const lastSentence = sentences[lastIndex];
+      if (
+        included.some(({ index }) => index === lastIndex) &&
+        lastSentence !== undefined &&
+        findMatches(redactPromptInjection(lastSentence), words).found.size > 0
+      ) {
+        emittedChunkEnds.add(JSON.stringify([chunk.documentId, chunk.page ?? null, chunk.position]));
+      }
     }
   }
   return { results: results.slice(0, MAX_RESULTS), total: results.length };

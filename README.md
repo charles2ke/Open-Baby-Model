@@ -143,7 +143,8 @@ can read a chunk that belongs to another account.
   citations, never written by Ergo, and deleting a document deletes the notes
   that quote it.
 - **Search inside documents** — finds the passages holding all of your words, in
-  any of their forms, and highlights them.
+  any of their forms, and highlights them. Repeated text at separate locations
+  stays distinct; only repeated sentences from overlapping chunks are deduplicated.
 - **Dates to act on** — lists the expiry, renewal and due dates your documents
   state, each with its sentence. Exact dates stay exact; month-only deadlines
   remain month-level. Nothing is sent to remind you.
@@ -678,13 +679,14 @@ original file if you need it.
 | File | What is read | Citations |
 | --- | --- | --- |
 | PDF | The text of each page. Pages without text go through OCR | Page and section |
-| `.docx`, `.pptx`, `.xlsx` | Paragraphs and tables, slides, and sheets with each cell named by its column | Section |
+| `.docx`, `.pptx`, `.xlsx` | Paragraphs and tables, slides, and sheets with header labels or compact `[column N]` markers for gaps | Section |
 | `.png`, `.jpg`, `.webp` | Text found by OCR | Section |
-| `.csv`, `.md`, transcripts and other UTF-8 text | Tables with each cell named by its column, Markdown without its markup, anything else as text | Section |
+| `.csv`, `.md`, transcripts and other UTF-8 text | Tables with header labels or compact `[column N]` markers for gaps, Markdown without its markup, anything else as text | Section |
 
 - **OCR reads English only** and makes mistakes, above all on photos and
   handwriting. The document list marks what was read from a scan; check it in
   the reader before relying on it.
+- **Animated WebP is rejected**; only static images are OCRed.
 - **Limits** — a file can be up to `MAX_FILE_BYTES`, a PDF up to 500 pages of
   which 30 need OCR, and an Office file up to 100 MB once unpacked. The text
   read out of a file can be up to `MAX_UPLOAD_BYTES`.

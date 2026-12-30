@@ -194,6 +194,8 @@ export function splitSentences(text: string): string[] {
     .filter((sentence) => sentence.length > 0);
 }
 
+export const MAX_CHUNK_CHARS = 600;
+
 /**
  * Groups sentences into chunks of up to `maxChars` characters, so that answers
  * keep enough context while remaining small enough to cite precisely. A chunk
@@ -204,7 +206,7 @@ export function splitSentences(text: string): string[] {
  * Sentences are kept on lines of their own, so a chunk splits back into
  * exactly the sentences of its document even where a line had no full stop.
  */
-export function chunkText(text: string, maxChars = 600): string[] {
+export function chunkText(text: string, maxChars = MAX_CHUNK_CHARS): string[] {
   const sentences = splitSentences(text);
   const chunks: string[] = [];
   let current = '';

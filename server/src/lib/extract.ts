@@ -27,6 +27,9 @@ const MAX_PAGE_PIXELS = 8_000_000;
 const OCR_SCALE = 200 / 72;
 /** Largest picture on a page that is decoded: an A4 page scanned at 600 dots per inch is 35 million pixels. */
 const MAX_IMAGE_PIXELS = 64_000_000;
+/** Image headers are parsed without decoding and within a small, fixed amount of input. */
+const MAX_IMAGE_HEADER_BYTES = 1024 * 1024;
+const MAX_IMAGE_HEADER_CHUNKS = 4096;
 /** A page with less text than this is treated as a scan, such as one holding only a page number. */
 const MIN_PAGE_TEXT = 16;
 /** Most a file may unpack to, so that a small archive cannot fill the memory. */
@@ -65,7 +68,147 @@ async function recognise(ocr: OcrWorker, image: Buffer): Promise<string> {
   return reflow(data.text.replace(/\n{2,}/g, '\n').trim());
 }
 
+type ImageDimensions = { width: number; height: number };
+
+function pngDimensions(data: Uint8Array): ImageDimensions | undefined {
+  const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  if (
+    bytes.length < 33 ||
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a ||
+    bytes.readUInt32BE(8) !== 13 ||
+    bytes.toString('ascii', 12, 16) !== 'IHDR'
+  ) {
+    return undefined;
+  }
+  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+}
+
+function jpegDimensions(data: Uint8Array): ImageDimensions | undefined {
+  const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined;
+  let offset = 2;
+  for (let chunks = 0; chunks < MAX_IMAGE_HEADER_CHUNKS && offset < Math.min(bytes.length, MAX_IMAGE_HEADER_BYTES); chunks += 1) {
+    if (bytes[offset] !== 0xff) return undefined;
+    while (bytes[offset] === 0xff && offset < Math.min(bytes.length, MAX_IMAGE_HEADER_BYTES)) offset += 1;
+    const marker = bytes[offset];
+    offset += 1;
+    if (marker === undefined || marker === 0x00 || marker === 0xda || marker === 0xd9) return undefined;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (offset + 2 > bytes.length || offset + 2 > MAX_IMAGE_HEADER_BYTES) return undefined;
+    const length = bytes.readUInt16BE(offset);
+    if (
+      length < 2 ||
+      offset + length > bytes.length ||
+      offset + length > MAX_IMAGE_HEADER_BYTES
+    ) {
+      return undefined;
+    }
+    const isStartOfFrame =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isStartOfFrame) {
+      if (length < 8) return undefined;
+      const components = bytes[offset + 7] as number;
+      if (components === 0 || length < 8 + components * 3) return undefined;
+      return {
+        height: bytes.readUInt16BE(offset + 3),
+        width: bytes.readUInt16BE(offset + 5),
+      };
+    }
+    offset += length;
+  }
+  return undefined;
+}
+
+function webpDimensions(data: Uint8Array): ImageDimensions | undefined {
+  const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  if (
+    bytes.length < 12 ||
+    bytes.toString('ascii', 0, 4) !== 'RIFF' ||
+    bytes.toString('ascii', 8, 12) !== 'WEBP'
+  ) {
+    return undefined;
+  }
+  const riffEnd = bytes.readUInt32LE(4) + 8;
+  if (riffEnd > bytes.length || riffEnd < 12) return undefined;
+  let offset = 12;
+  let extended = false;
+  let canvas: ImageDimensions | undefined;
+  let codec: ImageDimensions | undefined;
+  for (let chunks = 0; chunks < MAX_IMAGE_HEADER_CHUNKS && offset + 8 <= riffEnd; chunks += 1) {
+    const type = bytes.toString('ascii', offset, offset + 4);
+    const length = bytes.readUInt32LE(offset + 4);
+    const start = offset + 8;
+    const end = start + length;
+    if (end > riffEnd || end > bytes.length || end + (length & 1) > riffEnd) return undefined;
+    if (type === 'VP8X') {
+      if (offset !== 12 || extended || length !== 10) return undefined;
+      const flags = bytes[start] as number;
+      if ((flags & 0xc1) !== 0 || (flags & 0x02) !== 0 || bytes[start + 1] !== 0 || bytes[start + 2] !== 0 || bytes[start + 3] !== 0) {
+        return undefined;
+      }
+      extended = true;
+      canvas = {
+        width: 1 + bytes[start + 4]! + (bytes[start + 5]! << 8) + (bytes[start + 6]! << 16),
+        height: 1 + bytes[start + 7]! + (bytes[start + 8]! << 8) + (bytes[start + 9]! << 16),
+      };
+    } else if (type === 'VP8 ' && length >= 10 && (bytes[start]! & 1) === 0 && bytes[start + 3] === 0x9d && bytes[start + 4] === 0x01 && bytes[start + 5] === 0x2a) {
+      if (codec) return undefined;
+      codec = {
+        width: bytes.readUInt16LE(start + 6) & 0x3fff,
+        height: bytes.readUInt16LE(start + 8) & 0x3fff,
+      };
+    } else if (type === 'VP8L' && length >= 5 && bytes[start] === 0x2f && (bytes[start + 4]! >> 5) === 0) {
+      if (codec) return undefined;
+      codec = {
+        width: 1 + bytes[start + 1]! + ((bytes[start + 2]! & 0x3f) << 8),
+        height: 1 + (bytes[start + 2]! >> 6) + (bytes[start + 3]! << 2) + ((bytes[start + 4]! & 0x0f) << 10),
+      };
+    } else if (
+      type === 'ANMF' ||
+      type === 'ANIM' ||
+      (!extended && type !== 'VP8 ' && type !== 'VP8L') ||
+      (extended && type !== 'ICCP' && type !== 'ALPH' && type !== 'EXIF' && type !== 'XMP ')
+    ) {
+      return undefined;
+    }
+    offset = end + (length & 1);
+  }
+  if (offset !== riffEnd || !codec) return undefined;
+  if (extended) {
+    if (!canvas || canvas.width !== codec.width || canvas.height !== codec.height) return undefined;
+    return canvas;
+  }
+  return codec;
+}
+
+function imageDimensions(data: Uint8Array): ImageDimensions | undefined {
+  if (data[0] === 0x89) return pngDimensions(data);
+  if (data[0] === 0xff) return jpegDimensions(data);
+  return webpDimensions(data);
+}
+
 async function readImage(data: Uint8Array): Promise<ConvertedText> {
+  const dimensions = imageDimensions(data);
+  if (
+    !dimensions ||
+    dimensions.width === 0 ||
+    dimensions.height === 0
+  ) {
+    throw new FileError('That image could not be read');
+  }
+  if (dimensions.width > Math.floor(MAX_IMAGE_PIXELS / dimensions.height)) {
+    throw new FileError(`An image can have at most ${MAX_IMAGE_PIXELS} pixels`);
+  }
   const ocr = await startOcr();
   try {
     return { text: await recognise(ocr, Buffer.from(data)), source: 'scan' };
@@ -412,6 +555,7 @@ function readWorkbook(xml: (name: string) => string, sheets: string[], maxOutput
     const emit = (row: SheetRow): void => {
       if (emitted) output.append('\n');
       let first = true;
+      let previousColumn = -1;
       for (const [column, raw] of [...row.cells].sort(([a], [b]) => a - b)) {
         const cell = raw.replace(/\s+/g, ' ').trim();
         if (!cell) continue;
@@ -421,8 +565,11 @@ function readWorkbook(xml: (name: string) => string, sheets: string[], maxOutput
         if (label) {
           output.append(label.replace(/\s+/g, ' ').trim());
           output.append(': ');
+        } else if (column > previousColumn + 1) {
+          output.append(`[column ${column + 1}] `);
         }
         output.append(cell);
+        previousColumn = column;
       }
       emitted = true;
     };
@@ -508,9 +655,89 @@ function referencedWordParts(document: string, relationships: string): string[] 
   return parts;
 }
 
+/** Follows a presentation's slide list instead of inferring slide order from filenames. */
+function referencedPresentationSlides(
+  presentation: string,
+  relationships: string,
+): { slides: string[]; listed: number; valid: boolean } {
+  const targets = new Map<string, string>();
+  const relationshipIds = new Set<string>();
+  let validRelationships = true;
+  for (const { name, kind, value } of xmlTokens(relationships)) {
+    if (name !== 'Relationship' || kind === 'close') continue;
+    const type = relationshipAttribute(value, 'Type') ?? '';
+    const id = relationshipAttribute(value, 'Id');
+    const target = relationshipAttribute(value, 'Target');
+    if (!type.endsWith('/slide')) continue;
+    if (
+      !id ||
+      !target ||
+      (relationshipAttribute(value, 'TargetMode') ?? '').toLowerCase() === 'external'
+    ) {
+      validRelationships = false;
+      continue;
+    }
+    if (relationshipIds.has(id)) {
+      validRelationships = false;
+      continue;
+    }
+    relationshipIds.add(id);
+    if (target.includes('\\') || target.includes('?')) {
+      validRelationships = false;
+      continue;
+    }
+    let decodedTarget: string;
+    try {
+      decodedTarget = decodeURIComponent(target.split('#', 1)[0] as string);
+    } catch {
+      validRelationships = false;
+      continue;
+    }
+    if (
+      !decodedTarget ||
+      decodedTarget.includes('\\') ||
+      decodedTarget.includes('?') ||
+      decodedTarget.includes('\0') ||
+      decodedTarget.startsWith('//')
+    ) {
+      validRelationships = false;
+      continue;
+    }
+    const part = path.posix.normalize(
+      decodedTarget.startsWith('/')
+        ? decodedTarget.slice(1)
+        : path.posix.join('ppt', decodedTarget),
+    );
+    if (
+      part === '..' ||
+      part.startsWith('../') ||
+      !/^ppt\/slides\/[^/]+\.xml$/.test(part)
+    ) {
+      validRelationships = false;
+      continue;
+    }
+    targets.set(id, part);
+  }
+
+  const slides: string[] = [];
+  const seen = new Set<string>();
+  let listed = 0;
+  for (const { name, kind, value } of xmlTokens(presentation)) {
+    if (name !== 'sldId' || kind === 'close') continue;
+    listed += 1;
+    const id = relationshipAttribute(value, 'r:id');
+    if (!id) return { slides, listed, valid: false };
+    const part = targets.get(id);
+    if (!part || seen.has(part)) return { slides, listed, valid: false };
+    slides.push(part);
+    seen.add(part);
+  }
+  return { slides, listed, valid: validRelationships && listed > 0 && slides.length === listed };
+}
+
 /** The parts of an Office file that hold its text. */
 const OFFICE_PART =
-  /^(?:word\/(?:document|footnotes|endnotes)|ppt\/(?:slides\/slide|notesSlides\/notesSlide)\d+|xl\/(?:workbook|sharedStrings|styles|worksheets\/sheet\d+))\.xml$|^word\/_rels\/document\.xml\.rels$|^xl\/_rels\/workbook\.xml\.rels$/;
+  /^(?:word\/(?:document|footnotes|endnotes)|ppt\/(?:slides\/[^/]+|notesSlides\/notesSlide\d+)|xl\/(?:workbook|sharedStrings|styles|worksheets\/sheet\d+))\.xml$|^(?:word\/_rels\/document\.xml\.rels|ppt\/presentation\.xml|ppt\/_rels\/presentation\.xml\.rels|xl\/_rels\/workbook\.xml\.rels)$/;
 
 function readOffice(data: Uint8Array, maxOutputBytes: number): ConvertedText {
   let unzipped = 0;
@@ -564,7 +791,28 @@ function readOffice(data: Uint8Array, maxOutputBytes: number): ConvertedText {
     ];
     return { text: text.filter(Boolean).join('\n'), source: 'docx' };
   }
-  const slides = parts('ppt/slides/');
+  const fallbackSlides = parts('ppt/slides/');
+  const hasPresentation = files['ppt/presentation.xml'] !== undefined;
+  const hasRelationships = files['ppt/_rels/presentation.xml.rels'] !== undefined;
+  let slides = fallbackSlides;
+  if (hasPresentation || hasRelationships) {
+    if (!hasPresentation || !hasRelationships) {
+      throw new FileError('That presentation could not be read');
+    }
+    const related = referencedPresentationSlides(
+      xml('ppt/presentation.xml'),
+      xml('ppt/_rels/presentation.xml.rels'),
+    );
+    const relatedSlides = related.slides.filter((name) => files[name]);
+    if (
+      !related.valid ||
+      relatedSlides.length !== related.listed ||
+      relatedSlides.length !== related.slides.length
+    ) {
+      throw new FileError('That presentation could not be read');
+    }
+    slides = relatedSlides;
+  }
   if (slides.length > 0) {
     const text = slides.map((name, index) => `Slide ${index + 1}\n${paragraphs(xml(name))}`);
     const notes = parts('ppt/notesSlides/').map((name) => paragraphs(xml(name)));

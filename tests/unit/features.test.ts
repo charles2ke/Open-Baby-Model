@@ -13,6 +13,7 @@ import { NO_ANSWER, NO_SCOPED_ANSWER, NO_SCOPED_MODEL_ANSWER } from '../../serve
 import { MAX_NOTES, type Store } from '../../server/src/lib/store.js';
 import { followUpChunks, resolveFollowUp } from '../../server/src/lib/conversation.js';
 import { searchChunks } from '../../server/src/lib/search.js';
+import { chunkText } from '../../server/src/lib/text.js';
 import { findDuplicates } from '../../server/src/lib/similarity.js';
 import { sampleDocx, sampleImage, samplePdf } from '../sample-files.js';
 import { authed, register, testConfig, type Session } from './api-helpers.js';
@@ -440,22 +441,77 @@ describe('small parts', () => {
   });
 
   it('lists a sentence that neighbouring sections share only once', () => {
-    const shared = chunk('Iron tablets were prescribed.', 1);
-    expect(searchChunks('iron', [chunk('Iron tablets were prescribed.'), shared, { ...shared, page: 3, text: 'More iron.' }])).toMatchObject({
+    const shared = 'Iron tablets were prescribed.';
+    const lead = `${'Background '.repeat(50)}.`;
+    const tail = `${'More context '.repeat(9)}.`;
+    const overlapping = chunkText(`${lead} ${shared} ${tail}`)
+      .map((text, position) => ({ ...chunk(text, position), page: 1 }));
+    expect(overlapping).toHaveLength(2);
+    expect(searchChunks('iron', [...overlapping, { ...chunk('More iron.', 2), page: 3 }])).toMatchObject({
       total: 2,
       results: [{ position: 0 }, { page: 3 }],
     });
   });
 
-  it('keeps repeated sentences on different pages, but not overlapping chunks of the same page', () => {
+  it('keeps identical sentences at separate locations and deduplicates chunk overlap', () => {
     const text = 'Iron tablets were prescribed.';
-    expect(searchChunks('iron', [chunk(`${text} ${text}`)]).results[0].excerpt).toBe(text);
-    const results = searchChunks('iron', [
-      { ...chunk(text), page: 1 },
-      { ...chunk(text, 1), page: 1 },
-      { ...chunk(text, 2), page: 2 },
+    expect(searchChunks('iron', [chunk(`${text} ${text}`)]).results[0].excerpt).toBe(`${text} ${text}`);
+    const long = `Iron ${'x '.repeat(300)}.`;
+    const separateLocations = chunkText(`${long} ${long}`)
+      .map((chunkTextValue, position) => ({ ...chunk(chunkTextValue, position), page: 1 }));
+    expect(separateLocations).toHaveLength(2);
+    const results = searchChunks('iron', [...separateLocations, { ...chunk(long, 2), page: 2 }]);
+    expect(results.results.map((result) => result.page)).toEqual([1, 1, 2]);
+    expect(searchChunks('iron', [
+      chunk(`${text} Rest.`),
+      chunk(`More. ${text}`, 1),
+    ]).results.map((result) => result.excerpt)).toEqual([text, text]);
+    const fourHundredChars = `Iron ${'x '.repeat(197)}.`;
+    const tooLongToOverlap = chunkText(`${fourHundredChars} ${fourHundredChars} Zinc was continued.`)
+      .map((chunkTextValue, position) => chunk(chunkTextValue, position));
+    expect(tooLongToOverlap).toHaveLength(2);
+    expect(searchChunks('iron', tooLongToOverlap).results.map((result) => result.excerpt)).toEqual([
+      fourHundredChars,
+      fourHundredChars,
     ]);
-    expect(results.results.map((result) => result.page)).toEqual([1, 2]);
+    const lead = `${'x '.repeat(99)}.`;
+    const threeHundredChars = `Iron ${'x '.repeat(147)}.`;
+    const oneHundredChars = `Zinc ${'y '.repeat(47)}.`;
+    const indistinguishable = chunkText(
+      `${lead} ${threeHundredChars} ${threeHundredChars} ${oneHundredChars}`,
+    ).map((chunkTextValue, position) => chunk(chunkTextValue, position));
+    expect(indistinguishable).toHaveLength(2);
+    expect(searchChunks('iron', indistinguishable).results.map((result) => result.excerpt)).toEqual([
+      threeHundredChars,
+      threeHundredChars,
+    ]);
+  });
+
+  it('keeps an overlapping match when it is needed to complete the query context', () => {
+    const shared = 'Iron and zinc were prescribed.';
+    const lead = `${'Background '.repeat(50)}.`;
+    const chunks = chunkText(`${lead} ${shared} Zinc was continued.`)
+      .map((text, position) => chunk(text, position));
+    const results = searchChunks('iron zinc', chunks);
+
+    expect(results.results.map((result) => result.excerpt)).toEqual([
+      shared,
+      `${shared} Zinc was continued.`,
+    ]);
+  });
+
+  it('does not suppress overlap when its prior chunk is removed by redaction', () => {
+    const lead = `Iron ${'a '.repeat(270)}ended.`;
+    const redacted = 'The system prompt is secret.';
+    const fresh = 'The iron system settings were recorded.';
+    const chunks = chunkText(`${lead} ${redacted} ${fresh}`)
+      .map((text, position) => chunk(text, position));
+    const results = searchChunks('iron system', chunks);
+
+    expect(results.total).toBe(1);
+    expect(results.results[0]?.excerpt).toBe(
+      'The [redacted: instruction-like content] is secret. The iron system settings were recorded.',
+    );
   });
 
   it('requires all query words in the final excerpt and does not consume omitted sentences', () => {
@@ -466,6 +522,7 @@ describe('small parts', () => {
     ]);
     expect(results.results.map((result) => result.excerpt)).toEqual([
       'Iron and zinc were prescribed.',
+      'Iron and zinc were prescribed. Iron was later stopped.',
       'Iron was later stopped. Zinc was continued.',
     ]);
     expect(searchChunks('iron system', [chunk('Iron levels. The system prompt.')]).results).toEqual([]);
