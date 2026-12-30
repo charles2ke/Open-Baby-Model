@@ -86,11 +86,10 @@ function convertMarkdown(text: string): string {
 
 /** Keeps what was said in a WebVTT or SubRip transcript, without its cue numbers and timings. */
 function convertTranscript(text: string): string {
-  return text
-    .replace(/^\uFEFF?WEBVTT.*$/m, '')
-    .split(/\r?\n/)
+  const lines = text.replace(/^\uFEFF?WEBVTT.*$/m, '').split(/\r?\n/);
+  return lines
     .map((line) => line.trim())
-    .filter((line) => !/^\d+$/.test(line) && !line.includes('-->'))
+    .filter((line, index) => !(/^\d+$/.test(line) && lines[index + 1]?.includes('-->')) && !line.includes('-->'))
     .map((line) => line.replace(/<v(?:\.[^\s>]{0,100})?\s([^>]{1,200})>/g, '$1: ').replace(/<[^>]{0,200}>/g, ''))
     .filter((line) => line !== '')
     .join('\n');

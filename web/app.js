@@ -671,7 +671,8 @@ function fillReader(text, excerpt, highlight) {
   let page = 1;
   // Text between quotes, with a line where each page of a PDF ends.
   const addText = (from, to) => {
-    const [first, ...rest] = text.slice(from, to).split('\f');
+    const end = to === text.length && text.endsWith('\f') ? Math.max(from, to - 1) : to;
+    const [first, ...rest] = text.slice(from, end).split('\f');
     nodes.push(first);
     for (const part of rest) {
       const line = document.createElement('span');
@@ -1284,14 +1285,11 @@ function startOver() {
   renderEarlier();
 }
 
-/** Says what a question is answered from, dropping documents that are no longer stored. */
+/** Says what a question is answered from, including selections no longer stored. */
 function renderScopeSummary() {
   const { categories, documentIds } = state.scope;
   const stored = new Map(state.documents.map((doc) => [doc.id, doc.title]));
-  for (const id of [...documentIds].filter((id) => !stored.has(id))) {
-    documentIds.delete(id);
-  }
-  const names = [...[...categories].map(categoryLabel), ...[...documentIds].map((id) => stored.get(id))];
+  const names = [...[...categories].map(categoryLabel), ...[...documentIds].map((id) => stored.get(id) ?? 'Deleted document')];
   const more = names.length > 2 ? ` and ${names.length - 2} more` : '';
   $('ask-scope-summary').textContent =
     names.length === 0 ? 'Choose what to answer from' : `Answering only from ${names.slice(0, 2).join(', ')}${more}`;
@@ -1321,7 +1319,7 @@ function renderScope() {
   renderScopeSummary();
   const { categories, documentIds } = state.scope;
   const details = $('ask-scope');
-  details.hidden = state.documents.length === 0;
+  details.hidden = state.documents.length === 0 && categories.size === 0 && documentIds.size === 0;
   const open = details.open && !details.hidden;
   const stored = [...$('category').options].filter(({ value }) =>
     state.documents.some((doc) => doc.category === value));
@@ -1329,7 +1327,11 @@ function renderScope() {
     ...(open ? stored.map((option) => scopeChoice(option.textContent, option.value, categories)) : []),
   );
   $('ask-scope-documents').replaceChildren(
-    ...(open ? state.documents.map((doc) => scopeChoice(doc.title, doc.id, documentIds)) : []),
+    ...(open ? [
+      ...state.documents.map((doc) => scopeChoice(doc.title, doc.id, documentIds)),
+      ...[...documentIds].filter((id) => !state.documents.some((doc) => doc.id === id))
+        .map((id) => scopeChoice('Deleted document', id, documentIds)),
+    ] : []),
   );
 }
 

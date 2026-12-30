@@ -58,7 +58,8 @@ const SQL = {
   listPasskeys: 'SELECT * FROM passkeys WHERE user_id = ? ORDER BY id',
   selectPasskey: 'SELECT * FROM passkeys WHERE credential_id = ?',
   insertPasskey:
-    'INSERT INTO passkeys (user_id, credential_id, public_key, counter, name, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    `INSERT INTO passkeys (user_id, credential_id, public_key, counter, name, created_at)
+     SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM passkeys WHERE user_id = ?) < ?`,
   updateCounter: 'UPDATE passkeys SET counter = ? WHERE id = ?',
   deletePasskey: 'DELETE FROM passkeys WHERE id = ? AND user_id = ?',
   insertChallenge: 'INSERT INTO passkey_challenges (challenge_hash, user_id, expires_at) VALUES (?, ?, ?)',
@@ -232,7 +233,7 @@ export class Security {
     userId: number,
     name: string,
     credential: { id: string; publicKey: Uint8Array; counter: number },
-  ): Passkey {
+  ): Passkey | undefined {
     const createdAt = new Date().toISOString();
     const info = this.statements.insertPasskey.run(
       userId,
@@ -241,7 +242,12 @@ export class Security {
       credential.counter,
       name,
       createdAt,
+      userId,
+      MAX_PASSKEYS,
     );
+    if (info.changes === 0) {
+      return undefined;
+    }
     const id = Number(info.lastInsertRowid);
     this.store.audit(userId, 'auth.passkey_add', `passkey=${id}`);
     return { id, name, createdAt };

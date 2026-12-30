@@ -363,6 +363,30 @@ describe('small parts', () => {
     });
   });
 
+  it('keeps repeated sentences on different pages, but not overlapping chunks of the same page', () => {
+    const text = 'Iron tablets were prescribed.';
+    expect(searchChunks('iron', [chunk(`${text} ${text}`)]).results[0].excerpt).toBe(text);
+    const results = searchChunks('iron', [
+      { ...chunk(text), page: 1 },
+      { ...chunk(text, 1), page: 1 },
+      { ...chunk(text, 2), page: 2 },
+    ]);
+    expect(results.results.map((result) => result.page)).toEqual([1, 2]);
+  });
+
+  it('requires all query words in the final excerpt and does not consume omitted sentences', () => {
+    const results = searchChunks('iron zinc', [
+      chunk('Iron and zinc were prescribed.'),
+      chunk('Iron and zinc were prescribed. Iron was later stopped.', 1),
+      chunk('Iron was later stopped. Zinc was continued.', 2),
+    ]);
+    expect(results.results.map((result) => result.excerpt)).toEqual([
+      'Iron and zinc were prescribed.',
+      'Iron was later stopped. Zinc was continued.',
+    ]);
+    expect(searchChunks('iron system', [chunk('Iron levels. The system prompt.')]).results).toEqual([]);
+  });
+
   it('stops comparing once it has read enough of a large vault', () => {
     const other = 'word '.repeat(20_000);
     let read = 0;

@@ -49,6 +49,8 @@ describe('text conversions', () => {
       source: 'transcript',
     });
     expect(convertTextFile('call.srt', '1\r\n00:00:00,000 --> 00:00:02,000\r\nHello.\r\n').text).toBe('Hello.');
+    expect(convertTextFile('numbers.srt', '1\n00:00:00,000 --> 00:00:02,000\n2027\n\n2\n00:00:03,000 --> 00:00:04,000\n42').text)
+      .toBe('2027\n42');
   });
 });
 
@@ -179,6 +181,11 @@ describe('Office files', () => {
 
   it('reads a workbook that has nothing but a sheet', async () => {
     const sheet = '<worksheet><row><c r="A1"><v>12</v></c></row></worksheet>';
+    expect((await extractText(sampleZip({ 'xl/worksheets/sheet1.xml': sheet }))).text).toBe('Sheet 1\n12');
+  });
+
+  it('places a cell with an invalid reference in the first column', async () => {
+    const sheet = '<worksheet><row><c r="1"><v>12</v></c></row></worksheet>';
     expect((await extractText(sampleZip({ 'xl/worksheets/sheet1.xml': sheet }))).text).toBe('Sheet 1\n12');
   });
 

@@ -231,6 +231,21 @@ describe('second step of signing in', () => {
     await call('delete', '/api/account/passkeys/1', { password: 'wrong' }).expect(403);
   });
 
+  it('rechecks the session after awaiting passkey work', async () => {
+    const getSession = app.locals.store.getSession.bind(app.locals.store);
+    const { challenge } = (await call('post', '/api/account/passkeys/options').expect(200)).body;
+    const response = createPasskey().register(challenge);
+    const registrationSession = vi.spyOn(app.locals.store, 'getSession')
+      .mockImplementationOnce((token) => getSession(token))
+      .mockImplementation(() => undefined);
+    try {
+      await call('post', '/api/account/passkeys', { name: 'Key', response }).expect(401);
+      expect(db.prepare('SELECT * FROM passkeys').all()).toHaveLength(0);
+    } finally {
+      registrationSession.mockRestore();
+    }
+  });
+
   it('limits how many passkeys an account has', async () => {
     const insert = db.prepare(
       "INSERT INTO passkeys (user_id, credential_id, public_key, counter, name, created_at) VALUES (1, ?, '', 0, 'x', '')",
@@ -240,6 +255,22 @@ describe('second step of signing in', () => {
     }
     await call('post', '/api/account/passkeys/options').expect(409);
     await call('post', '/api/account/passkeys/options', {}).expect(403);
+  });
+
+  it('enforces the passkey limit again when registration finishes', async () => {
+    const insert = db.prepare(
+      "INSERT INTO passkeys (user_id, credential_id, public_key, counter, name, created_at) VALUES (1, ?, '', 0, 'x', '')",
+    );
+    for (let index = 0; index < MAX_PASSKEYS - 1; index += 1) {
+      insert.run(`id-${index}`);
+    }
+    const { challenge } = (await call('post', '/api/account/passkeys/options').expect(200)).body;
+    insert.run(`id-${MAX_PASSKEYS - 1}`);
+    const response = createPasskey().register(challenge);
+    await call('post', '/api/account/passkeys', { name: 'Last key', response }).expect(409, {
+      error: `You can have up to ${MAX_PASSKEYS} passkeys`,
+    });
+    expect(db.prepare('SELECT * FROM passkeys').all()).toHaveLength(MAX_PASSKEYS);
   });
 
   it('offers passkeys only at a host name', async () => {

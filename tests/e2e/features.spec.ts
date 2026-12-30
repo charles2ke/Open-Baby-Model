@@ -79,6 +79,7 @@ test('a PDF, a Word document and a scan are read here, and answers cite their pa
   await shot(page, '22-answer-from-pdf-page');
   await page.locator('#answer .citations a').first().click();
   await expect(page.locator('#reader-content .page-break').first()).toHaveText('Page 2');
+  await expect(page.locator('#reader-content .page-break')).toHaveCount(1);
   // What the second page quotes is marked there, not where page 1 says the same.
   const marks = page.locator('#reader-content mark');
   await expect(marks.filter({ hasText: '350 EUR' })).toBeVisible();
@@ -99,6 +100,29 @@ test('a PDF, a Word document and a scan are read here, and answers cite their pa
   await page.locator('#file').setInputFiles({ name: 'x.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([0, 159, 146, 150]) });
   await page.locator('#save-button').click();
   await expect(page.locator('#status')).toHaveClass(/error/);
+});
+
+test('a deleted selected document does not widen the question scope', async ({ page }) => {
+  await signUp(page, uniqueEmail('deleted-scope'));
+  await add(page, 'Selected', 'finance', 'The policy ends in 2030.');
+  await add(page, 'Other', 'finance', 'The policy ends in 2040.');
+  await openTab(page, 'Ask');
+  await page.locator('#ask-scope-summary').click();
+  await page.locator('#ask-scope').getByLabel('Selected', { exact: true }).check();
+  await openTab(page, 'Documents');
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: 'Delete Selected' }).click();
+  await expect(page.getByRole('button', { name: 'Delete Selected' })).toHaveCount(0);
+  await openTab(page, 'Ask');
+  await expect(page.locator('#ask-scope-summary')).toContainText('Deleted document');
+  const response = page.waitForResponse((response) =>
+    response.url().endsWith('/api/ask') && response.request().method() === 'POST');
+  await page.locator('#question').fill('When does the policy end?');
+  await page.locator('#ask-button').click();
+  expect((await response).status()).toBe(404);
+  await expect(page.locator('#answer')).not.toContainText('2040');
+  await page.locator('#ask-scope-clear').click();
+  await expect(page.locator('#ask-scope-summary')).toHaveText('Choose what to answer from');
 });
 
 test('questions keep to the documents chosen, follow each other up, and are kept as notes', async ({ page }) => {
@@ -246,6 +270,7 @@ test('an authenticator app, a passkey and recovery codes sign in, and a password
   await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
   await signIn.click();
   await expect(page.locator('#second-step-hint')).toContainText('authenticator app');
+  await expect(page.getByLabel('Code', { exact: true })).toHaveAccessibleDescription(/authenticator app/);
   await page.getByLabel('Code', { exact: true }).fill('000000');
   await signIn.click();
   await expect(page.locator('#status')).toContainText('That code is not right');

@@ -61,20 +61,22 @@ export function searchChunks(query: string, chunks: IndexedChunk[]): SearchResul
     // Neighbouring chunks repeat a sentence, which is only listed once.
     let quoted = '';
     let previous = -1;
+    const included = new Set<string>();
     splitSentences(text).forEach((sentence, index) => {
-      const key = `${chunk.documentId} ${sentence}`;
-      if (seen.has(key) || findMatches(sentence, words).matches.length === 0) {
+      const key = JSON.stringify([chunk.documentId, chunk.page ?? null, sentence]);
+      if (seen.has(key) || included.has(key) || findMatches(sentence, words).matches.length === 0) {
         return;
       }
-      seen.add(key);
+      included.add(key);
       // A gap is marked, so that sentences apart do not read as if one followed the other.
       const separator = previous === index - 1 ? ' ' : SKIPPED;
       quoted += quoted === '' ? sentence : `${separator}${sentence}`;
       previous = index;
     });
     const excerpt = redactPromptInjection(quoted);
-    const { matches } = findMatches(excerpt, words);
-    if (matches.length > 0) {
+    const { matches, found } = findMatches(excerpt, words);
+    if (found.size === words.size) {
+      included.forEach((key) => seen.add(key));
       results.push({
         documentId: chunk.documentId,
         documentTitle: redactPromptInjection(chunk.documentTitle),

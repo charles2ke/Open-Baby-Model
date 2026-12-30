@@ -199,6 +199,10 @@ export function registerSecurityRoutes(app: Express, deps: SecurityDeps): void {
       return;
     }
     const passkey = security.addPasskey(user.id, parsed.data.name, credential);
+    if (!passkey) {
+      res.status(409).json({ error: `You can have up to ${MAX_PASSKEYS} passkeys` });
+      return;
+    }
     res.status(201).json({ passkey, ...secondFactorAdded(req) });
   });
 

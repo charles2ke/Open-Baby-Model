@@ -247,6 +247,18 @@ describe('api', () => {
       .expect(413);
   });
 
+  it('rejects supported binary documents larger than the document limit', async () => {
+    const smallApp = createApp({
+      config: testConfig({ maxFileBytes: 8, maxUploadBytes: 1024 }),
+      db: openDatabase(':memory:'),
+    });
+    const session = await register(smallApp, 'user@example.com');
+    await authed(smallApp, 'post', '/api/documents', session)
+      .field('category', 'health')
+      .attach('file', Buffer.from('%PDF-1.7\n'), 'large.pdf')
+      .expect(413, { error: 'Upload too large' });
+  });
+
   it('rejects malformed JSON bodies', async () => {
     const session = await register(app, 'user@example.com');
     await authed(app, 'post', '/api/ask', session)
