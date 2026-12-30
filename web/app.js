@@ -1537,10 +1537,18 @@ async function refreshSecurity() {
         element('span', `passkey added ${formatDate(passkey.createdAt)}`, 'document-meta'),
       );
       const remove = element('button', 'Remove', 'danger small');
-      remove.type = 'submit';
-      remove.setAttribute('form', 'security-form');
-      remove.value = `passkey-remove:${passkey.id}`;
+      remove.type = 'button';
       remove.setAttribute('aria-label', `Remove passkey ${passkey.name}`);
+      remove.addEventListener('click', () => {
+        if (!$('security-form').reportValidity()) {
+          return;
+        }
+        guard((origin) =>
+          busy(remove, 'Working…', () =>
+            changeSecurity(`passkey-remove:${passkey.id}`, $('security-password').value, origin),
+          ),
+        );
+      });
       item.append(label, remove);
       return item;
     }),
