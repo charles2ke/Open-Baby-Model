@@ -453,12 +453,13 @@ export class Store {
   /** The user's other documents that hold the same text as `content`, or most of it. */
   duplicatesOf(user: UserRow, documentId: number, content: string): Duplicate[] {
     const dataKey = this.dataKeyFor(user);
-    const rows = this.statement('newestContents').iterate(user.id, documentId) as Iterable<{
-      id: number;
-      title: string;
-      content_encrypted: string;
-    }>;
+    const statement = this.statement('newestContents');
     function* others(): Generator<{ id: number; title: string; content: string }> {
+      const rows = statement.iterate(user.id, documentId) as Iterable<{
+        id: number;
+        title: string;
+        content_encrypted: string;
+      }>;
       for (const { id, title, content_encrypted: encrypted } of rows) {
         yield { id, title, content: decrypt(dataKey, encrypted) };
       }
