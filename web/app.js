@@ -2,6 +2,8 @@ import { createPasskey, passkeysSupported, usePasskey } from './passkeys.js';
 
 const state = {
   csrfToken: '',
+  authPending: false,
+  backupOwner: undefined,
   email: '',
   integrations: [],
   documents: [],
@@ -114,6 +116,49 @@ async function busy(button, label, action) {
     button.disabled = false;
     button.removeAttribute('aria-busy');
     button.textContent = original;
+  }
+}
+
+/** Keeps one backup request's button state from being overwritten by an older request. */
+async function busyBackup(button, label, action) {
+  const previous = state.backupOwner;
+  const owner = { original: previous?.original ?? button.textContent };
+  state.backupOwner = owner;
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  button.textContent = label;
+  try {
+    await action();
+  } finally {
+    if (state.backupOwner === owner) {
+      state.backupOwner = undefined;
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      button.textContent = owner.original;
+    }
+  }
+}
+
+/** Releases the backup control when its session ends; late work loses ownership. */
+function resetBackupControl() {
+  const owner = state.backupOwner;
+  state.backupOwner = undefined;
+  const button = $('backup-button');
+  button.disabled = false;
+  button.removeAttribute('aria-busy');
+  button.textContent = owner?.original ?? button.textContent;
+}
+
+/** Keeps one sign-in attempt active across password, registration and passkey controls. */
+async function runAuth(button, label, action) {
+  if (state.authPending) {
+    return;
+  }
+  state.authPending = true;
+  try {
+    await busy(button, label, action);
+  } finally {
+    state.authPending = false;
   }
 }
 
@@ -259,6 +304,7 @@ function navigate(path) {
 }
 
 function showSignedIn(session, path = pathFromHash()) {
+  resetBackupControl();
   state.csrfToken = session.csrfToken;
   state.email = session.email;
   $('session-email').textContent = session.email;
@@ -274,6 +320,7 @@ function hidePassword() {
 }
 
 function showSignedOut() {
+  resetBackupControl();
   state.csrfToken = '';
   state.email = '';
   $('session-email').textContent = '';
@@ -1784,16 +1831,16 @@ function wire() {
 
   $('auth-form').addEventListener('submit', (event) => {
     event.preventDefault();
-    guard(() => busy($('login-button'), 'Signing in…', () => handleAuth('login')));
+    guard(() => runAuth($('login-button'), 'Signing in…', () => handleAuth('login')));
   });
 
   $('register-button').addEventListener('click', () =>
-    guard(() => busy($('register-button'), 'Creating…', () => handleAuth('register'))),
+    guard(() => runAuth($('register-button'), 'Creating…', () => handleAuth('register'))),
   );
 
   $('passkey-login-button').addEventListener('click', () =>
     guard(() =>
-      busy($('passkey-login-button'), 'Waiting for your device…', async () => {
+      runAuth($('passkey-login-button'), 'Waiting for your device…', async () => {
         const options = await api('/api/auth/passkey/options', { method: 'POST' });
         const response = await usePasskey(options);
         await enter(await api('/api/auth/passkey', { method: 'POST', body: { response } }), 'Signed in.');
@@ -2070,19 +2117,28 @@ function wire() {
 
   $('backup-form').addEventListener('submit', (event) => {
     event.preventDefault();
+    const sessionToken = state.csrfToken;
     guard((origin) =>
-      busy($('backup-button'), 'Encrypting…', async () => {
+      busyBackup($('backup-button'), 'Encrypting…', async () => {
         const passphrase = $('backup-passphrase').value;
         // A typo would leave a backup that nobody can open.
         if (passphrase !== $('backup-passphrase-again').value) {
           throw new Error('The two passphrases do not match.');
         }
         const response = await api('/api/account/backup', { method: 'POST', body: { passphrase }, file: true });
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
+        const blob = await response.blob();
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
         const name = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') ?? '')?.[1];
-        download(await response.blob(), name ?? 'baby-model.bmbackup');
+        download(blob, name ?? 'baby-model.bmbackup');
         $('backup-form').reset();
         setStatus('Backup downloaded. Keep its passphrase: it cannot be opened without it.', false, origin);
       }),
+      sessionToken,
     );
   });
 
@@ -2130,6 +2186,7 @@ function wire() {
           body: { currentPassword: $('current-password').value, newPassword },
         });
         // The server replaces this session along with the password.
+        resetBackupControl();
         state.csrfToken = csrfToken;
         clearPasswordChange();
         setStatus(

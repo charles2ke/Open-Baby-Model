@@ -60,7 +60,9 @@ const SQL = {
   insertPasskey:
     `INSERT INTO passkeys (user_id, credential_id, public_key, counter, name, created_at)
      SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM passkeys WHERE user_id = ?) < ?`,
-  updateCounter: 'UPDATE passkeys SET counter = ? WHERE id = ?',
+  updateCounter: `UPDATE passkeys SET counter = ?
+    WHERE id = ? AND counter = ?
+      AND (? > ? OR (? = 0 AND ? = 0))`,
   deletePasskey: 'DELETE FROM passkeys WHERE id = ? AND user_id = ?',
   insertChallenge: 'INSERT INTO passkey_challenges (challenge_hash, user_id, expires_at) VALUES (?, ?, ?)',
   useChallenge: 'DELETE FROM passkey_challenges WHERE challenge_hash = ? AND user_id IS ? AND expires_at > ?',
@@ -253,8 +255,16 @@ export class Security {
     return { id, name, createdAt };
   }
 
-  updateCounter(passkeyId: number, counter: number): void {
-    this.statements.updateCounter.run(counter, passkeyId);
+  updateCounter(passkeyId: number, previousCounter: number, counter: number): boolean {
+    return this.statements.updateCounter.run(
+      counter,
+      passkeyId,
+      previousCounter,
+      counter,
+      previousCounter,
+      previousCounter,
+      counter,
+    ).changes > 0;
   }
 
   removePasskey(userId: number, passkeyId: number): boolean {

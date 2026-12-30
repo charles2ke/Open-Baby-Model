@@ -3,7 +3,7 @@ import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../server/src/app.js';
 import { openDatabase, type Db } from '../../server/src/lib/db.js';
-import { LOCK_MS, MAX_FAILURES, MAX_PASSKEYS } from '../../server/src/lib/security.js';
+import { LOCK_MS, MAX_FAILURES, MAX_PASSKEYS, Security } from '../../server/src/lib/security.js';
 import { toBase32, totpCode, totpUri, verifyTotp } from '../../server/src/lib/totp.js';
 import { createPasskey } from '../authenticator.js';
 import { authed, login, PASSWORD, register, sessionFrom, testConfig, type Session } from './api-helpers.js';
@@ -218,6 +218,53 @@ describe('second step of signing in', () => {
     expect((await attempt(createPasskey('http://localhost', false))).status).toBe(400);
     expect((await attempt(createPasskey(), { name: '' })).status).toBe(400);
     expect((await call('get', '/api/account/security')).body.passkeys).toHaveLength(1);
+  });
+
+  it('rejects stale counter snapshots and never moves a counter backwards', async () => {
+    await addPasskey();
+    const security = new Security(db, app.locals.store);
+
+    expect(security.updateCounter(1, 0, 2)).toBe(true);
+    expect(security.updateCounter(1, 0, 1)).toBe(false);
+    expect(security.updateCounter(1, 0, 3)).toBe(false);
+    expect(security.updateCounter(1, 2, 2)).toBe(false);
+    expect(security.updateCounter(1, 2, 0)).toBe(false);
+    expect(db.prepare('SELECT counter FROM passkeys').get()).toEqual({ counter: 2 });
+    expect(security.updateCounter(1, 2, 3)).toBe(true);
+    expect(security.updateCounter(999, 0, 1)).toBe(false);
+  });
+
+  it('does not issue a session if the counter advances during passkey verification', async () => {
+    const { passkey } = await addPasskey();
+    const { challenge } = (await request(app).post('/api/auth/passkey/options').set('Host', 'localhost').expect(200)).body;
+    const security = new Security(db, app.locals.store);
+    const advance = Security.prototype.updateCounter;
+    const update = vi.spyOn(Security.prototype, 'updateCounter').mockImplementation((id, previous, counter) => {
+      expect([previous, counter]).toEqual([0, 1]);
+      expect(advance.call(security, id, previous, 2)).toBe(true);
+      return advance.call(security, id, previous, counter);
+    });
+    const sessionsBefore = db.prepare('SELECT COUNT(*) AS count FROM sessions').get();
+    try {
+      const response = await request(app).post('/api/auth/passkey').set('Host', 'localhost')
+        .send({ response: passkey.sign(challenge) }).expect(401);
+      expect(update).toHaveBeenCalledOnce();
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(db.prepare('SELECT COUNT(*) AS count FROM sessions').get()).toEqual(sessionsBefore);
+      expect(db.prepare('SELECT counter FROM passkeys').get()).toEqual({ counter: 2 });
+    } finally {
+      update.mockRestore();
+    }
+  });
+
+  it('allows passkeys whose authenticator counter remains zero', async () => {
+    const { passkey } = await addPasskey();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const { challenge } = (await request(app).post('/api/auth/passkey/options').set('Host', 'localhost').expect(200)).body;
+      await request(app).post('/api/auth/passkey').set('Host', 'localhost')
+        .send({ response: passkey.sign(challenge, 0) }).expect(200);
+    }
+    expect(db.prepare('SELECT counter FROM passkeys').get()).toEqual({ counter: 0 });
   });
 
   it('keeps a challenge to the account and the purpose it was made for', async () => {

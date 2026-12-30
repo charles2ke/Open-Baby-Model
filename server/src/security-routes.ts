@@ -259,7 +259,11 @@ export function registerSecurityRoutes(app: Express, deps: SecurityDeps): void {
       res.status(401).json({ error: 'That passkey could not be used to sign in' });
       return;
     }
-    security.updateCounter(passkey.id, verification.authenticationInfo.newCounter);
+    if (!security.updateCounter(passkey.id, passkey.counter, verification.authenticationInfo.newCounter)) {
+      store.audit(null, 'auth.failed');
+      res.status(401).json({ error: 'That passkey could not be used to sign in' });
+      return;
+    }
     store.audit(user.id, 'auth.login', `passkey=${passkey.id}`);
     res.json(startSession(res, user));
   });

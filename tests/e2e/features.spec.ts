@@ -12,6 +12,18 @@ const LOCALHOST = `http://localhost:${E2E_PORT}/`;
 const ERGO_PORTAL = `http://127.0.0.1:${E2E_PORT + 2}/`;
 const DEMO = `http://127.0.0.1:${E2E_PORT + 3}/Open-Baby-Model/`;
 
+type BackupTestWindow = Window & {
+  holdBackupBlob?: boolean;
+  backupBlobStarted?: boolean;
+  releaseBackupBlob?: () => Promise<void>;
+};
+
+type AuthTestWindow = Window & {
+  holdPasskeyPrompt?: boolean;
+  passkeyPromptPending?: boolean;
+  cancelPasskeyPrompt?: () => void;
+};
+
 function uniqueEmail(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1e6)}@example.com`;
 }
@@ -21,6 +33,14 @@ async function signUp(page: Page, email: string, url = '/'): Promise<void> {
   await page.getByLabel('Email').fill(email);
   await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
   await page.getByRole('button', { name: 'Create account' }).click();
+  await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
+}
+
+async function signIn(page: Page, email: string, password: string, url = '/'): Promise<void> {
+  await page.goto(url);
+  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Password (minimum 12 characters)').fill(password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
 }
 
@@ -545,6 +565,200 @@ test('a backup restores into another server, and passkeys are not offered on an 
   await openTab(page, 'Documents');
   await page.locator('#document-list').getByRole('link', { name: 'Mortgage' }).click();
   await expect(page.locator('#reader-content')).toContainText('March 2041');
+});
+
+test('one sign-in attempt at a time covers password and passkey ceremonies', async ({ page }) => {
+  const devtools = await page.context().newCDPSession(page);
+  await devtools.send('WebAuthn.enable');
+  await devtools.send('WebAuthn.addVirtualAuthenticator', {
+    options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true },
+  });
+  await page.addInitScript(() => {
+    const testWindow = window as AuthTestWindow;
+    const nativeGet = navigator.credentials.get.bind(navigator.credentials);
+    Object.defineProperty(navigator.credentials, 'get', {
+      configurable: true,
+      value: (options: CredentialRequestOptions) => {
+        if (!testWindow.holdPasskeyPrompt) {
+          return nativeGet(options);
+        }
+        testWindow.passkeyPromptPending = true;
+        return new Promise((_resolve, reject) => {
+          testWindow.cancelPasskeyPrompt = () => reject(new DOMException('Cancelled for the test.', 'AbortError'));
+        });
+      },
+    });
+  });
+
+  const email = uniqueEmail('serialized-auth');
+  await signUp(page, email, LOCALHOST);
+  await openTab(page, 'Account');
+  await page.getByLabel('Confirm with your password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Add a passkey' }).click();
+  await expect(page.locator('#passkey-list')).toContainText('My passkey');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  let loginRequests = 0;
+  let passkeyOptionRequests = 0;
+  page.on('request', (request) => {
+    if (request.method() !== 'POST') {
+      return;
+    }
+    if (request.url().endsWith('/api/auth/login')) {
+      loginRequests += 1;
+    }
+    if (request.url().endsWith('/api/auth/passkey/options')) {
+      passkeyOptionRequests += 1;
+    }
+  });
+
+  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
+  const heldLogin = await holdResponse(page, '/api/auth/login', 'POST');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await heldLogin.ready;
+  await page.getByRole('button', { name: 'Use a passkey' }).click();
+  await page.waitForTimeout(100);
+  expect(passkeyOptionRequests).toBe(0);
+  heldLogin.release();
+  await expect(page.locator('#second-step-hint')).toContainText('passkey');
+  heldLogin.remove();
+
+  await page.evaluate(() => {
+    (window as AuthTestWindow).holdPasskeyPrompt = true;
+  });
+  await page.getByRole('button', { name: 'Use a passkey' }).click();
+  await page.waitForFunction(() => (window as AuthTestWindow).passkeyPromptPending === true);
+  const requestsBeforePasswordRetry = loginRequests;
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.waitForTimeout(100);
+  expect(loginRequests).toBe(requestsBeforePasswordRetry);
+
+  await page.evaluate(() => (window as AuthTestWindow).cancelPasskeyPrompt?.());
+  await expect(page.locator('#status')).toContainText('No passkey was used.');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect.poll(() => loginRequests).toBe(requestsBeforePasswordRetry + 1);
+  await expect(page.locator('#status')).toContainText('second step');
+});
+
+test('stale backup responses and errors cannot affect a later session', async ({ page }) => {
+  await page.addInitScript(() => {
+    const testWindow = window as BackupTestWindow;
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const response = await nativeFetch(...args);
+      const url = args[0] instanceof Request ? args[0].url : String(args[0]);
+      if (!testWindow.holdBackupBlob || !url.includes('/api/account/backup') || !response.ok) {
+        return response;
+      }
+      let resolveBlob!: (blob: Blob) => void;
+      const blob = new Promise<Blob>((resolve) => {
+        resolveBlob = resolve;
+      });
+      testWindow.backupBlobStarted = true;
+      testWindow.releaseBackupBlob = async () => resolveBlob(await response.blob());
+      return new Proxy(response, {
+        get(target, property) {
+          if (property === 'blob') {
+            return () => blob;
+          }
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    };
+  });
+  const email = uniqueEmail('stale-backup');
+  await signUp(page, email);
+  await openTab(page, 'Account');
+  let downloads = 0;
+  page.on('download', () => {
+    downloads += 1;
+  });
+
+  const staleResponseReady = deferred();
+  const releaseStaleResponse = deferred();
+  const currentResponseReady = deferred();
+  const releaseCurrentResponse = deferred();
+  await page.route('**/api/account/backup', async (route) => {
+    const { passphrase } = route.request().postDataJSON() as { passphrase: string };
+    const response = await route.fetch();
+    if (passphrase === 'original backup phrase') {
+      staleResponseReady.resolve();
+      await releaseStaleResponse.promise;
+    } else if (passphrase === 'current session phrase') {
+      currentResponseReady.resolve();
+      await releaseCurrentResponse.promise;
+    }
+    await route.fulfill({ response });
+  });
+  await page.getByLabel('Backup passphrase (minimum 12 characters)').fill('original backup phrase');
+  await page.getByLabel('Repeat the passphrase').fill('original backup phrase');
+  await page.getByRole('button', { name: 'Download backup' }).click();
+  await staleResponseReady.promise;
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await signIn(page, email, PASSWORD);
+  await openTab(page, 'Account');
+  await page.getByLabel('Backup passphrase (minimum 12 characters)').fill('current session phrase');
+  await page.getByLabel('Repeat the passphrase').fill('current session phrase');
+  await expect(page.getByRole('button', { name: 'Download backup' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Download backup' }).click();
+  await currentResponseReady.promise;
+  releaseStaleResponse.resolve();
+  await page.waitForTimeout(100);
+  await expect(page.locator('#backup-button')).toBeDisabled();
+  await expect(page.locator('#backup-button')).toHaveText('Encrypting…');
+  expect(downloads).toBe(0);
+  const currentDownload = page.waitForEvent('download');
+  releaseCurrentResponse.resolve();
+  const backup = await currentDownload;
+  expect(backup.suggestedFilename()).toMatch(/^baby-model-\d{4}-\d\d-\d\d\.bmbackup$/);
+  await expect(page.locator('#backup-button')).toBeEnabled();
+  await expect(page.locator('#backup-button')).toHaveText('Download backup');
+  expect(downloads).toBe(1);
+  await page.unroute('**/api/account/backup');
+
+  await page.evaluate(() => {
+    (window as BackupTestWindow).holdBackupBlob = true;
+  });
+  await page.getByLabel('Backup passphrase (minimum 12 characters)').fill('stale blob phrase');
+  await page.getByLabel('Repeat the passphrase').fill('stale blob phrase');
+  await page.getByRole('button', { name: 'Download backup' }).click();
+  await page.waitForFunction(() => (window as BackupTestWindow).backupBlobStarted === true);
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await signIn(page, email, PASSWORD);
+  await openTab(page, 'Account');
+  await page.getByLabel('Backup passphrase (minimum 12 characters)').fill('later session phrase');
+  await page.getByLabel('Repeat the passphrase').fill('later session phrase');
+  await page.evaluate(async () => {
+    const testWindow = window as BackupTestWindow;
+    await testWindow.releaseBackupBlob?.();
+    testWindow.holdBackupBlob = false;
+  });
+  await expect(page.locator('#backup-button')).toBeEnabled();
+  expect(downloads).toBe(1);
+  await expect(page.getByLabel('Backup passphrase (minimum 12 characters)')).toHaveValue('later session phrase');
+
+  const failed = deferred();
+  const releaseFailure = deferred();
+  await page.route('**/api/account/backup', async (route) => {
+    failed.resolve();
+    await releaseFailure.promise;
+    await route.abort();
+  });
+  await page.getByRole('button', { name: 'Download backup' }).click();
+  await failed.promise;
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await signIn(page, email, PASSWORD);
+  await openTab(page, 'Account');
+  await page.getByLabel('Backup passphrase (minimum 12 characters)').fill('final session phrase');
+  await page.getByLabel('Repeat the passphrase').fill('final session phrase');
+  releaseFailure.resolve();
+  await expect(page.locator('#backup-button')).toBeEnabled();
+  await page.unroute('**/api/account/backup');
+  await expect(page.locator('#status')).not.toContainText(/fetch/i);
+  await expect(page.getByLabel('Backup passphrase (minimum 12 characters)')).toHaveValue('final session phrase');
+  expect(downloads).toBe(1);
 });
 
 test('the demo offers search, notes and scope, and hides what needs a server', async ({ page }) => {

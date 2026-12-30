@@ -50,8 +50,8 @@ export function createPasskey(origin = 'http://localhost', verified = true) {
         },
       };
     },
-    sign(challenge: string) {
-      counter += 1;
+    sign(challenge: string, counterOverride?: number) {
+      counter = counterOverride ?? counter + 1;
       const client = clientData('webauthn.get', challenge);
       const data = authenticatorData();
       const signature = crypto.sign('sha256', Buffer.concat([data, sha256(client)]), privateKey);
