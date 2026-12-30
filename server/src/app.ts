@@ -14,7 +14,7 @@ import { loadConfig, type AppConfig } from './lib/config.js';
 import { MAX_HISTORY, resolveFollowUp } from './lib/conversation.js';
 import { openDatabase, type Db } from './lib/db.js';
 import { createExtractor, type Extract } from './lib/extraction.js';
-import { convertTextFile, FileError, fileKind, type Source } from './lib/formats.js';
+import { convertTextFile, FileError, FileTooLargeError, fileKind, type Source } from './lib/formats.js';
 import {
   CATEGORIES,
   NoteLimitError,
@@ -180,7 +180,7 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
   const db = deps.db ?? openDatabase(config.databaseFile);
   const store = new Store(db, config.masterKey);
   const fetchImpl = deps.fetch ?? fetch;
-  const extract = deps.extract ?? createExtractor(config.extractTimeoutMs);
+  const extract = deps.extract ?? createExtractor(config.extractTimeoutMs, undefined, config.maxUploadBytes);
   const security = new Security(db, store);
 
   const app = express();
@@ -482,7 +482,7 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
           res.status(413).json({ error: 'Upload too large' });
           return;
         } else {
-          ({ text: content, source } = convertTextFile(originalname, buffer.toString('utf8')));
+          ({ text: content, source } = convertTextFile(originalname, buffer.toString('utf8'), config.maxUploadBytes));
         }
         if (Buffer.byteLength(content, 'utf8') > config.maxUploadBytes) {
           res.status(413).json({ error: 'That file holds too much text. Split it into smaller files.' });
@@ -940,6 +940,10 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
   app.use((error: Error, _req: Request, res: Response, _next: NextFunction) => {
     if (error instanceof VaultNotEmptyError) {
       res.status(409).json({ error: error.message });
+      return;
+    }
+    if (error instanceof FileTooLargeError) {
+      res.status(413).json({ error: error.message });
       return;
     }
     if (

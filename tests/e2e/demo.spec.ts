@@ -18,6 +18,36 @@ test('the demo network check rejects requests outside the site', () => {
   expect(isDemoSiteRequest(new URL('/other/app.js', DEMO).href)).toBe(false);
 });
 
+test('the built demo converts ordinary CSV and rejects output amplification in the browser', async ({ page }) => {
+  await page.goto(DEMO);
+  await page.getByLabel('Email').fill(`csv-${Date.now()}@example.com`);
+  await page.getByLabel('Password (minimum 12 characters)').fill('correct-horse-battery-staple');
+  await page.getByRole('button', { name: 'Create account' }).click();
+  await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
+
+  const addCsv = async (title: string, csv: string): Promise<void> => {
+    await page.locator('#tabbar').getByRole('link', { name: 'Add' }).click();
+    await page.getByLabel('Title', { exact: true }).fill(title);
+    await page.getByLabel('Category', { exact: true }).selectOption('other');
+    await page.locator('#file').setInputFiles({
+      name: `${title}.csv`,
+      mimeType: 'text/csv',
+      buffer: Buffer.from(csv),
+    });
+    await page.getByRole('button', { name: 'Save securely' }).click();
+  };
+
+  await addCsv('small-csv', 'A,B\nx,y');
+  await expect(page.locator('#status')).toContainText('Document stored and encrypted.');
+  await expect(page.locator('#document-list').getByText('small-csv')).toBeVisible();
+
+  const amplified = `${'A'.repeat(4096)},B\n${Array(513).fill('x,y').join('\n')}`;
+  await addCsv('amplified-csv', amplified);
+  await expect(page.locator('#status')).toHaveText('That file holds too much text. Split it into smaller files.');
+  await expect(page.locator('#status')).toHaveClass(/error/);
+  await expect(page.locator('#document-list').getByText('amplified-csv')).toHaveCount(0);
+});
+
 test('the demo website runs the portal in the browser with a sample vault', async ({ page }) => {
   const requests: string[] = [];
   page.on('request', (request) => requests.push(request.url()));

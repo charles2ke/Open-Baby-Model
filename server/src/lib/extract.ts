@@ -6,7 +6,7 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { TextItem } from 'pdfjs-dist/types/src/display/api.js';
 import { createWorker, type Worker as OcrWorker } from 'tesseract.js';
 
-import { FileError, fileKind, rowsToText, type ConvertedText } from './formats.js';
+import { appendRowsToText, BoundedText, FileError, fileKind, type ConvertedText } from './formats.js';
 
 /**
  * Reads the text of PDF and Office files and scans. Everything runs on this
@@ -365,7 +365,7 @@ function byNumber(a: string, b: string): number {
   return Number(/(\d+)\.xml$/.exec(a)?.[1]) - Number(/(\d+)\.xml$/.exec(b)?.[1]);
 }
 
-function readWorkbook(xml: (name: string) => string, sheets: string[]): string {
+function readWorkbook(xml: (name: string) => string, sheets: string[], maxOutputBytes: number): string {
   const strings = sharedStrings(xml('xl/sharedStrings.xml'));
   const dates = dateStyles(xml('xl/styles.xml'));
   const workbook = xml('xl/workbook.xml');
@@ -382,21 +382,25 @@ function readWorkbook(xml: (name: string) => string, sheets: string[]): string {
       names.set(attribute(value, 'r:id') ?? '', attribute(value, 'name') ?? '');
     }
   }
-  return sheets
-    .map((file, index) => {
-      const rows = rowsToText(sheetRows(xml(file), strings, dates, from1904));
-      const title = names.get(targets.get(file) ?? '') || String(index + 1);
-      return rows && `Sheet ${title}\n${rows}`;
-    })
-    .filter(Boolean)
-    .join('\n');
+  const output = new BoundedText(maxOutputBytes);
+  let hasSheet = false;
+  sheets.forEach((file, index) => {
+    const rows = sheetRows(xml(file), strings, dates, from1904);
+    if (!rows.some((row) => row.some((cell) => cell.trim() !== ''))) return;
+    if (hasSheet) output.append('\n');
+    const title = names.get(targets.get(file) ?? '') || String(index + 1);
+    output.append(`Sheet ${title}\n`);
+    appendRowsToText(output, rows);
+    hasSheet = true;
+  });
+  return output.toString();
 }
 
 /** The parts of an Office file that hold its text. */
 const OFFICE_PART =
   /^(?:word\/(?:document|footnotes|endnotes)|ppt\/(?:slides\/slide|notesSlides\/notesSlide)\d+|xl\/(?:workbook|sharedStrings|styles|worksheets\/sheet\d+))\.xml$|^xl\/_rels\/workbook\.xml\.rels$/;
 
-function readOffice(data: Uint8Array): ConvertedText {
+function readOffice(data: Uint8Array, maxOutputBytes: number): ConvertedText {
   let unzipped = 0;
   let files: Record<string, Uint8Array>;
   try {
@@ -430,13 +434,16 @@ function readOffice(data: Uint8Array): ConvertedText {
   }
   const sheets = parts('xl/worksheets/');
   if (sheets.length > 0) {
-    return { text: readWorkbook(xml, sheets), source: 'xlsx' };
+    return { text: readWorkbook(xml, sheets, maxOutputBytes), source: 'xlsx' };
   }
   throw new FileError('That archive is not a Word, PowerPoint or Excel file');
 }
 
 /** Reads a file whose first bytes {@link fileKind} recognises. */
-export async function extractText(data: Uint8Array): Promise<ConvertedText> {
+export async function extractText(
+  data: Uint8Array,
+  maxOutputBytes = Number.POSITIVE_INFINITY,
+): Promise<ConvertedText> {
   const kind = fileKind(data);
   let converted: ConvertedText;
   if (kind === 'pdf') {
@@ -444,7 +451,7 @@ export async function extractText(data: Uint8Array): Promise<ConvertedText> {
   } else if (kind === 'image') {
     converted = await readImage(data);
   } else if (kind === 'zip') {
-    converted = readOffice(data);
+    converted = readOffice(data, maxOutputBytes);
   } else {
     throw new FileError(
       'Older .doc, .xls and .ppt files cannot be read. Save the file as .docx, .xlsx, .pptx or PDF and import that.',

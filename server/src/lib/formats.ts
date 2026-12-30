@@ -14,6 +14,34 @@ export interface ConvertedText {
 /** A file that could not be read, with a message its owner can act on. */
 export class FileError extends Error {}
 
+/** A file whose converted text exceeds the configured upload budget. */
+export class FileTooLargeError extends FileError {
+  constructor() {
+    super('That file holds too much text. Split it into smaller files.');
+  }
+}
+
+/** Builds converted text without ever retaining more than its byte budget. */
+export class BoundedText {
+  private readonly chunks: string[] = [];
+  private bytes = 0;
+
+  constructor(private readonly maxBytes = Number.POSITIVE_INFINITY) {}
+
+  append(text: string): void {
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (this.bytes + bytes > this.maxBytes) {
+      throw new FileTooLargeError();
+    }
+    this.chunks.push(text);
+    this.bytes += bytes;
+  }
+
+  toString(): string {
+    return this.chunks.join('');
+  }
+}
+
 export type FileKind = 'pdf' | 'zip' | 'image' | 'legacy-office';
 
 /** Recognises a file by its first bytes, never by the name or type its sender claims. */
@@ -39,29 +67,58 @@ export function fileKind(data: Uint8Array): FileKind | undefined {
  * that a quoted row still says what its values mean: `Policy: Home; Premium: 240`.
  * The first row names the columns when every cell in it is a label.
  */
-export function rowsToText(rows: string[][]): string {
-  const filled = rows
-    .map((row) => row.map((cell) => cell.replace(/\s+/g, ' ').trim()))
-    .filter((row) => row.some((cell) => cell !== ''));
-  const [header = [], ...body] = filled;
-  const labelled = body.length > 0 && header.every((cell) => cell !== '' && !/^[-$£€]?[\d.,/: -]+%?$/.test(cell));
-  return (labelled ? body : filled)
-    .map((row) =>
-      row
-        .map((cell, index) => (cell && labelled && header[index] ? `${header[index]}: ${cell}` : cell))
-        .filter((cell) => cell !== '')
-        .join('; '),
-    )
-    .join('\n');
+export function appendRowsToText(output: BoundedText, rows: string[][]): boolean {
+  const isFilled = (row: string[]): boolean => row.some((cell) => /\S/.test(cell));
+  const first = rows.findIndex(isFilled);
+  if (first < 0) return false;
+  let hasBody = false;
+  for (let index = first + 1; index < rows.length; index += 1) {
+    if (isFilled(rows[index])) {
+      hasBody = true;
+      break;
+    }
+  }
+  const normalise = (cell: string): string => cell.replace(/\s+/g, ' ').trim();
+  const header = rows[first];
+  const labelled = hasBody && header.every((raw) => {
+    const cell = raw.trim();
+    return cell !== '' && !/^[-$£€]?[\d.,/:\s-]+%?$/.test(cell);
+  });
+  let emitted = false;
+  for (let rowIndex = labelled ? first + 1 : first; rowIndex < rows.length; rowIndex += 1) {
+    const row = rows[rowIndex];
+    if (!isFilled(row)) continue;
+    if (emitted) output.append('\n');
+    let first = true;
+    row.forEach((raw, index) => {
+      const cell = normalise(raw);
+      if (!cell) return;
+      if (!first) output.append('; ');
+      first = false;
+      if (labelled && header[index]) {
+        output.append(normalise(header[index] as string));
+        output.append(': ');
+      }
+      output.append(cell);
+    });
+    emitted = true;
+  }
+  return emitted;
+}
+
+export function rowsToText(rows: string[][], maxBytes = Number.POSITIVE_INFINITY): string {
+  const output = new BoundedText(maxBytes);
+  appendRowsToText(output, rows);
+  return output.toString();
 }
 
 /** Reads a delimited file, or returns `undefined` when its lines do not hold columns. */
-function convertCsv(text: string): string | undefined {
+function convertCsv(text: string, maxBytes: number): string | undefined {
   const records = splitCsvRecords(text.replace(/^\uFEFF/, '')).filter((record) => record.trim() !== '');
   const [header = ''] = records;
   const delimiter = detectDelimiter(header);
   const rows = records.map((record) => parseCsvLine(record, delimiter));
-  return rows.length > 1 && (rows[0] as string[]).length > 1 ? rowsToText(rows) : undefined;
+  return rows.length > 1 && (rows[0] as string[]).length > 1 ? rowsToText(rows, maxBytes) : undefined;
 }
 
 /**
@@ -96,7 +153,11 @@ function convertTranscript(text: string): string {
 }
 
 /** Converts a text file by its extension. Any other text is kept exactly as it was uploaded. */
-export function convertTextFile(name: string, text: string): ConvertedText {
+export function convertTextFile(
+  name: string,
+  text: string,
+  maxOutputBytes = Number.POSITIVE_INFINITY,
+): ConvertedText {
   const extension = /\.([a-z0-9]+)$/i.exec(name)?.[1]?.toLowerCase();
   if (extension === 'md' || extension === 'markdown') {
     return { text: convertMarkdown(text), source: 'markdown' };
@@ -104,6 +165,6 @@ export function convertTextFile(name: string, text: string): ConvertedText {
   if (extension === 'vtt' || extension === 'srt') {
     return { text: convertTranscript(text), source: 'transcript' };
   }
-  const table = extension === 'csv' || extension === 'tsv' ? convertCsv(text) : undefined;
+  const table = extension === 'csv' || extension === 'tsv' ? convertCsv(text, maxOutputBytes) : undefined;
   return table === undefined ? { text, source: 'text' } : { text: table, source: 'csv' };
 }

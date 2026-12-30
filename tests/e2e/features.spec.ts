@@ -26,6 +26,10 @@ type AuthTestWindow = Window & {
   cancelPasskeyPrompt?: () => void;
 };
 
+type SideEffectTestWindow = Window & {
+  sideEffectFetchFinished?: Record<string, boolean>;
+};
+
 function uniqueEmail(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1e6)}@example.com`;
 }
@@ -471,6 +475,135 @@ test('delayed security actions stay scoped to the session that started them', as
   expect(passkeyRegistrations).toBe(0);
   await expect(page.locator('#recovery-codes')).toBeEmpty();
   await options.remove();
+});
+
+test('a delayed briefing cannot reset the next session’s draft', async ({ page }) => {
+  await page.addInitScript(() => {
+    const testWindow = window as SideEffectTestWindow;
+    testWindow.sideEffectFetchFinished = {};
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const url = args[0] instanceof Request ? args[0].url : String(args[0]);
+      const method = args[0] instanceof Request ? args[0].method : args[1]?.method ?? 'GET';
+      const response = await nativeFetch(...args);
+      if (!url.includes('/api/notes') || method !== 'POST') return response;
+      return new Proxy(response, {
+        get(target, property) {
+          if (property === 'json') {
+            return async () => {
+              const data = await target.json();
+              setTimeout(() => { testWindow.sideEffectFetchFinished!.briefing = true; }, 0);
+              return data;
+            };
+          }
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    };
+  });
+  const nextEmail = uniqueEmail('briefing-next');
+  await signUp(page, nextEmail);
+  await openTab(page, 'Account');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await signUp(page, uniqueEmail('briefing-first'));
+  await openTab(page, 'Ask');
+  await page.getByRole('link', { name: 'Saved notes and briefings' }).click();
+  const briefing = await holdResponse(page, '/api/notes', 'POST');
+  await page.getByLabel('Heading').fill('Private original');
+  await page.getByLabel('What it should cover, one per line, up to 10').fill('Private question');
+  await page.getByRole('button', { name: 'Write briefing' }).click();
+  await briefing.ready;
+  await openTab(page, 'Account');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await page.getByLabel('Email').fill(nextEmail);
+  await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
+  await openTab(page, 'Ask');
+  await page.getByRole('link', { name: 'Saved notes and briefings' }).click();
+  await page.getByLabel('Heading').fill('Next draft');
+  await page.getByLabel('What it should cover, one per line, up to 10').fill('Next question');
+  briefing.release();
+  await page.waitForFunction(() => (window as SideEffectTestWindow).sideEffectFetchFinished?.briefing === true);
+  await expect(page.getByRole('button', { name: 'Write briefing' })).toBeEnabled();
+  await expect(page.getByLabel('Heading')).toHaveValue('Next draft');
+  await expect(page.getByLabel('What it should cover, one per line, up to 10')).toHaveValue('Next question');
+  await expect(page.locator('#status')).not.toContainText('Briefing saved');
+  await briefing.remove();
+});
+
+test('a delayed restore cannot reset the next session’s account form', async ({ page }) => {
+  await page.addInitScript(() => {
+    const testWindow = window as SideEffectTestWindow;
+    testWindow.sideEffectFetchFinished = {};
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const url = args[0] instanceof Request ? args[0].url : String(args[0]);
+      const method = args[0] instanceof Request ? args[0].method : args[1]?.method ?? 'GET';
+      const response = await nativeFetch(...args);
+      if (!url.includes('/api/account/restore') || method !== 'POST') return response;
+      return new Proxy(response, {
+        get(target, property) {
+          if (property === 'json') {
+            return async () => {
+              const data = await target.json();
+              setTimeout(() => { testWindow.sideEffectFetchFinished!.restore = true; }, 0);
+              return data;
+            };
+          }
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    };
+  });
+  await signUp(page, uniqueEmail('restore-source'));
+  await add(page, 'Backup source', 'finance', 'This document is in the backup.');
+  await openTab(page, 'Account');
+  await page.getByLabel('Backup passphrase (minimum 12 characters)').fill(PASSPHRASE);
+  await page.getByLabel('Repeat the passphrase').fill(PASSPHRASE);
+  const downloading = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Download backup' }).click();
+  const backup = await downloading;
+  const backupPath = await backup.path();
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  const nextEmail = uniqueEmail('restore-next');
+  await signUp(page, nextEmail);
+  await openTab(page, 'Account');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await signUp(page, uniqueEmail('restore-first'));
+  await openTab(page, 'Account');
+  const restore = await holdResponse(page, '/api/account/restore', 'POST');
+  await page.locator('#restore-file').setInputFiles(backupPath);
+  await page.locator('#restore-passphrase').fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Restore backup' }).click();
+  await restore.ready;
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+
+  await page.getByLabel('Email').fill(nextEmail);
+  await page.getByLabel('Password (minimum 12 characters)').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
+  await openTab(page, 'Account');
+  await page.locator('#restore-file').setInputFiles({
+    name: 'next-session.bmbackup',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.from('next session restore file'),
+  });
+  await page.locator('#restore-passphrase').fill('next restore passphrase');
+  restore.release();
+  await page.waitForFunction(() => (window as SideEffectTestWindow).sideEffectFetchFinished?.restore === true);
+  await expect(page.getByRole('button', { name: 'Restore backup' })).toBeEnabled();
+  await expect(page.locator('#restore-passphrase')).toHaveValue('next restore passphrase');
+  expect(await page.locator('#restore-file').evaluate((input: HTMLInputElement) =>
+    input.files?.[0]?.name)).toBe('next-session.bmbackup');
+  await expect(page.locator('#status')).not.toContainText('Restored ');
+  await restore.remove();
 });
 
 test('a delayed upload cannot affect the next session', async ({ page }) => {

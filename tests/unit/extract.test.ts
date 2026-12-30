@@ -1,7 +1,7 @@
 import { zipSync, strToU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
 import { extractText, reflow } from '../../server/src/lib/extract.js';
-import { convertTextFile, FileError, fileKind, rowsToText } from '../../server/src/lib/formats.js';
+import { convertTextFile, FileError, FileTooLargeError, fileKind, rowsToText } from '../../server/src/lib/formats.js';
 import { sampleDocx, sampleImage, samplePdf, sampleZip, scannedPdf } from '../sample-files.js';
 
 describe('file kinds', () => {
@@ -25,7 +25,12 @@ describe('text conversions', () => {
     });
     expect(rowsToText([['2024', '10'], ['2025', '20']])).toBe('2024; 10\n2025; 20');
     expect(rowsToText([['Name'], ['Ada', 'extra']])).toBe('Name: Ada; extra');
+    expect(rowsToText([['Name'], [' '], ['Ada'], ['']])).toBe('Name: Ada');
     expect(rowsToText([])).toBe('');
+  });
+
+  it('limits CSV output before repeated column labels amplify it', () => {
+    expect(() => convertTextFile('table.csv', 'A,B\n😀,😀', 10)).toThrow(FileTooLargeError);
   });
 
   it('keeps a text file that holds no columns as it is', () => {
@@ -224,6 +229,42 @@ describe('Office files', () => {
   it('reads a workbook that has nothing but a sheet', async () => {
     const sheet = '<worksheet><row><c r="A1"><v>12</v></c></row></worksheet>';
     expect((await extractText(sampleZip({ 'xl/worksheets/sheet1.xml': sheet }))).text).toBe('Sheet 1\n12');
+  });
+
+  it('limits XLSX output cumulatively across sheets', async () => {
+    const workbook = sampleZip({
+      'xl/worksheets/sheet1.xml': '<worksheet><row><c><v>123456</v></c></row></worksheet>',
+      'xl/worksheets/sheet2.xml': '<worksheet><row><c><v>654321</v></c></row></worksheet>',
+    });
+    await expect(extractText(workbook, 20)).rejects.toBeInstanceOf(FileTooLargeError);
+  });
+
+  it('stops normalising repeated shared strings in XLSX headers and body rows at the budget', async () => {
+    const shared = 'long shared value '.repeat(1000);
+    const sharedCell = '<c t="s"><v>0</v></c>';
+    const sheets = [
+      `<row><c><v>1</v></c></row>${`<row>${sharedCell}</row>`.repeat(2000)}`,
+      `<row>${sharedCell.repeat(2000)}</row><row><c><v>x</v></c></row>`,
+    ];
+    const replace = String.prototype.replace;
+    let normalisations = 0;
+    const spy = vi.spyOn(String.prototype, 'replace').mockImplementation(function (this: string, ...args) {
+      if (String(this) === shared && String(args[0]) === String(/\s+/g)) normalisations += 1;
+      return replace.apply(this, args);
+    });
+    try {
+      for (const sheet of sheets) {
+        normalisations = 0;
+        const workbook = sampleZip({
+          'xl/sharedStrings.xml': `<sst><si><t>${shared}</t></si></sst>`,
+          'xl/worksheets/sheet1.xml': `<worksheet>${sheet}</worksheet>`,
+        });
+        await expect(extractText(workbook, 64)).rejects.toBeInstanceOf(FileTooLargeError);
+        expect(normalisations).toBe(1);
+      }
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('places a cell with an invalid reference in the first column', async () => {

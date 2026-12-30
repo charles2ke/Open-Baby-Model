@@ -5,16 +5,17 @@ import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createExtractor } from '../../server/src/lib/extraction.js';
-import { FileError } from '../../server/src/lib/formats.js';
+import { FileError, FileTooLargeError } from '../../server/src/lib/formats.js';
 
 /** Stands in for the real worker, which the end-to-end tests run: it does what the first byte says. */
 const WORKER = `
 import { parentPort, workerData } from 'node:worker_threads';
-const [action] = workerData;
+const [action] = workerData.data;
 if (action === 1) throw new Error('secret text');
 if (action === 2) parentPort.postMessage({ error: 'Too many pages' });
 if (action === 3) parentPort.postMessage({ error: null });
 if (action === 4) setInterval(() => undefined, 1000);
+if (action === 6) parentPort.postMessage({ error: 'too much text', tooLarge: true });
 if (action === 0) {
   const started = Date.now();
   setTimeout(() => parentPort.postMessage({ text: started + ' ' + Date.now(), source: 'pdf' }), 100);
@@ -50,6 +51,7 @@ describe('extraction worker', () => {
     await expect(extract(Uint8Array.of(1))).rejects.toThrow(new FileError('That file could not be read'));
     await expect(extract(Uint8Array.of(2))).rejects.toThrow(new FileError('Too many pages'));
     await expect(extract(Uint8Array.of(3))).rejects.toThrow(new FileError('That file could not be read'));
+    await expect(extract(Uint8Array.of(6))).rejects.toBeInstanceOf(FileTooLargeError);
   });
 
   it('stops a file that takes too long', async () => {

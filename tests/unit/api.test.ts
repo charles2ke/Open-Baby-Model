@@ -9,6 +9,8 @@ import { openDatabase } from '../../server/src/lib/db.js';
 import { MAX_MODELS } from '../../server/src/lib/store.js';
 import { NO_ANSWER, NO_MODEL_ANSWER } from '../../server/src/lib/model.js';
 import { REDACTED } from '../../server/src/lib/text.js';
+import { extractText } from '../../server/src/lib/extract.js';
+import { sampleZip } from '../sample-files.js';
 import { authed, login, PASSWORD, register, sessionFrom, testConfig, type Session } from './api-helpers.js';
 
 describe('api', () => {
@@ -245,6 +247,56 @@ describe('api', () => {
       .field('category', 'health')
       .attach('file', Buffer.alloc(4096, 'a'), 'big.txt')
       .expect(413);
+  });
+
+  it('enforces CSV and XLSX output budgets at the HTTP boundary', async () => {
+    const csvValue = '😀'.repeat(63);
+    const csvContent = `A,B\n${csvValue},${csvValue}`;
+    const csvExpected = `A: ${csvValue}; B: ${csvValue}`;
+    const csvLimit = Buffer.byteLength(csvExpected, 'utf8');
+    const csvApp = createApp({
+      config: testConfig({ maxUploadBytes: csvLimit }),
+      db: openDatabase(':memory:'),
+    });
+    const csvSession = await register(csvApp, 'csv-budget@example.com');
+    const csvSuccess = await authed(csvApp, 'post', '/api/documents', csvSession)
+      .field('category', 'other')
+      .attach('file', Buffer.from(csvContent), 'exact.csv')
+      .expect(201);
+    const storedCsv = await authed(csvApp, 'get', `/api/documents/${csvSuccess.body.document.id}`, csvSession).expect(200);
+    expect(storedCsv.body.document.content).toBe(csvExpected);
+    expect(Buffer.byteLength(storedCsv.body.document.content, 'utf8')).toBe(csvLimit);
+    await authed(csvApp, 'post', '/api/documents', csvSession)
+      .field('category', 'other')
+      .attach('file', Buffer.from(`${'A'.repeat(250)},B\nx,y\nx,y`), 'expanded.csv')
+      .expect(413, { error: 'That file holds too much text. Split it into smaller files.' });
+
+    const workbook = (first: string, second?: string): Buffer =>
+      sampleZip({
+       'xl/worksheets/sheet1.xml': `<worksheet><row><c><v>${first}</v></c></row></worksheet>`,
+       ...(second
+         ? { 'xl/worksheets/sheet2.xml': `<worksheet><row><c><v>${second}</v></c></row></worksheet>` }
+         : {}),
+      });
+    const exactCell = 'x'.repeat(504);
+    const xlsxLimit = Buffer.byteLength(`Sheet 1\n${exactCell}`, 'utf8');
+    const xlsxApp = createApp({
+      config: testConfig({ maxUploadBytes: xlsxLimit }),
+      db: openDatabase(':memory:'),
+      extract: (data) => extractText(data, xlsxLimit),
+    });
+    const xlsxSession = await register(xlsxApp, 'xlsx-budget@example.com');
+    const xlsxSuccess = await authed(xlsxApp, 'post', '/api/documents', xlsxSession)
+      .field('category', 'other')
+      .attach('file', workbook(exactCell), 'exact.xlsx');
+    expect(xlsxSuccess.status, JSON.stringify(xlsxSuccess.body)).toBe(201);
+    const storedXlsx = await authed(xlsxApp, 'get', `/api/documents/${xlsxSuccess.body.document.id}`, xlsxSession).expect(200);
+    expect(storedXlsx.body.document.content).toBe(`Sheet 1\n${exactCell}`);
+    expect(Buffer.byteLength(storedXlsx.body.document.content, 'utf8')).toBe(xlsxLimit);
+    await authed(xlsxApp, 'post', '/api/documents', xlsxSession)
+      .field('category', 'other')
+      .attach('file', workbook('x'.repeat(300), 'y'.repeat(300)), 'expanded.xlsx')
+      .expect(413, { error: 'That file holds too much text. Split it into smaller files.' });
   });
 
   it('rejects supported binary documents larger than the document limit', async () => {

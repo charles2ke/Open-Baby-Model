@@ -4,6 +4,7 @@ const state = {
   csrfToken: '',
   authPending: false,
   backupOwner: undefined,
+  busySessionOwners: new Map(),
   email: '',
   integrations: [],
   documents: [],
@@ -117,6 +118,36 @@ async function busy(button, label, action) {
     button.removeAttribute('aria-busy');
     button.textContent = original;
   }
+}
+
+/** Keeps one session-owned side effect from restoring another session's busy control. */
+async function busySession(button, label, action, sessionToken) {
+  const previous = state.busySessionOwners.get(button);
+  const owner = { original: previous?.original ?? button.textContent };
+  state.busySessionOwners.set(button, owner);
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  button.textContent = label;
+  try {
+    await action();
+  } finally {
+    if (state.busySessionOwners.get(button) === owner && state.csrfToken === sessionToken) {
+      state.busySessionOwners.delete(button);
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      button.textContent = owner.original;
+    }
+  }
+}
+
+/** Releases session-owned controls before a new session is shown. */
+function resetBusyControls() {
+  for (const [button, owner] of state.busySessionOwners) {
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+    button.textContent = owner.original;
+  }
+  state.busySessionOwners.clear();
 }
 
 /** Keeps one backup request's button state from being overwritten by an older request. */
@@ -304,6 +335,7 @@ function navigate(path) {
 }
 
 function showSignedIn(session, path = pathFromHash()) {
+  resetBusyControls();
   resetBackupControl();
   state.csrfToken = session.csrfToken;
   state.email = session.email;
@@ -320,6 +352,7 @@ function hidePassword() {
 }
 
 function showSignedOut() {
+  resetBusyControls();
   resetBackupControl();
   state.csrfToken = '';
   state.email = '';
@@ -2054,18 +2087,26 @@ function wire() {
 
   $('note-form').addEventListener('submit', (event) => {
     event.preventDefault();
+    const sessionToken = state.csrfToken;
     guard((origin) =>
-      busy($('create-note-button'), 'Writing…', async () => {
+      busySession($('create-note-button'), 'Writing…', async () => {
         const category = $('note-category').value;
         const questions = $('note-questions').value.split('\n').map((line) => line.trim()).filter(Boolean);
         await api('/api/notes', {
           method: 'POST',
           body: { title: $('note-title').value, questions, ...(category === '' ? {} : { categories: [category] }) },
         });
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
         $('note-form').reset();
-        setStatus('Briefing saved.', false, origin);
         await refreshNotes();
-      }),
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
+        setStatus('Briefing saved.', false, origin);
+      }, sessionToken),
+      sessionToken,
     );
   });
 
@@ -2144,21 +2185,32 @@ function wire() {
 
   $('restore-form').addEventListener('submit', (event) => {
     event.preventDefault();
+    const sessionToken = state.csrfToken;
     guard((origin) =>
-      busy($('restore-button'), 'Restoring…', async () => {
+      busySession($('restore-button'), 'Restoring…', async () => {
         const form = new FormData();
         form.append('passphrase', $('restore-passphrase').value);
         form.append('file', $('restore-file').files[0]);
         const { restored } = await api('/api/account/restore', { method: 'POST', form });
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
         $('restore-form').reset();
+        await refreshDocuments();
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
+        await refreshModels();
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
         setStatus(
           `Restored ${plural(restored.documents, 'document')}, ${plural(restored.models, 'model')} and ${plural(restored.notes, 'note')}.`,
           false,
           origin,
         );
-        await refreshDocuments();
-        await refreshModels();
-      }),
+      }, sessionToken),
+      sessionToken,
     );
   });
 
@@ -2187,6 +2239,7 @@ function wire() {
         });
         // The server replaces this session along with the password.
         resetBackupControl();
+        resetBusyControls();
         state.csrfToken = csrfToken;
         clearPasswordChange();
         setStatus(

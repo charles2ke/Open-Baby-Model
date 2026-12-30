@@ -381,10 +381,12 @@ describe('demo backend', () => {
   });
 
   it('limits uploads and accounts as the server does', async () => {
+    const amplifiedCsv = `${'A'.repeat(4096)},B\n${Array(513).fill('x,y').join('\n')}`;
     await expectSameReplies([
       register,
       [201, 'POST', '/api/documents', { fields: { category: 'other' }, files: [{ name: 'limit.txt', content: 'abc '.repeat(MiB / 2) }] }],
       [413, 'POST', '/api/documents', { fields: { category: 'other' }, files: [{ name: 'over.txt', content: 'abc '.repeat(MiB / 2) + 'd' }] }],
+      [413, 'POST', '/api/documents', { fields: { category: 'other' }, files: [{ name: 'amplified.csv', content: amplifiedCsv }] }],
       [201, 'POST', '/api/documents', { fields: { title: 'Field', category: 'other', content: 'abc '.repeat(MiB / 4).slice(1) } }],
       [413, 'POST', '/api/documents', { fields: { title: 'Field', category: 'other', content: 'abc '.repeat(MiB / 4) } }],
       [413, 'POST', '/api/documents', { fields: { category: 'other' }, files: [{ field: 'attachment', name: 'a.txt', content: 'text' }] }],

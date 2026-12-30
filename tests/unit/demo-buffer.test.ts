@@ -63,6 +63,7 @@ describe('demo buffer', () => {
       expect([...Shim.from(text)]).toEqual([...Buffer.from(text)]);
       expect([...Shim.from(text, 'utf8')]).toEqual([...Buffer.from(text, 'utf8')]);
       expect([...Shim.from(text, 'UTF-8')]).toEqual([...Buffer.from(text, 'utf-8')]);
+      expect(Shim.byteLength(text, 'utf8')).toBe(Buffer.byteLength(text, 'utf8'));
     }
   });
 

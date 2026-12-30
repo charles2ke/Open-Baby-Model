@@ -18,6 +18,7 @@ SEXTETS.set('_', 63);
 
 // Keeps a byte order mark, as Node does, rather than dropping it.
 const UTF8 = new TextDecoder('utf-8', { ignoreBOM: true });
+const UTF8_ENCODER = new TextEncoder();
 
 function encodingOf(encoding = 'utf8'): 'utf8' | 'base64' {
   const name = encoding.toLowerCase();
@@ -66,6 +67,14 @@ function withText(bytes: Uint8Array<ArrayBuffer>): Bytes {
 }
 
 export const Buffer = {
+  /** Returns the number of bytes needed to encode text as UTF-8. */
+  byteLength(value: string, encoding = 'utf8'): number {
+    if (encoding.toLowerCase() !== 'utf8' && encoding.toLowerCase() !== 'utf-8') {
+      throw new TypeError(`Unsupported encoding: ${encoding}`);
+    }
+    return UTF8_ENCODER.encode(value).byteLength;
+  },
+
   /** Copies bytes, or encodes text as UTF-8 or decodes it from base64. */
   from(value: string | ArrayLike<number>, encoding?: string): Bytes {
     if (typeof value !== 'string') {

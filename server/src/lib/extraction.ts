@@ -1,6 +1,6 @@
 import { Worker } from 'node:worker_threads';
 
-import { FileError, type ConvertedText } from './formats.js';
+import { FileError, FileTooLargeError, type ConvertedText } from './formats.js';
 
 /** Reads the text of a PDF, Office file or image. Rejects with a {@link FileError} when it cannot. */
 export type Extract = (data: Uint8Array) => Promise<ConvertedText>;
@@ -16,14 +16,18 @@ const WORKER_URL = new URL(import.meta.url.replace(/extraction(\.[jt]s).*$/, 'ex
  * Reads files in worker threads, so that a large or malicious one neither
  * holds up other requests nor runs for longer than `timeoutMs`.
  */
-export function createExtractor(timeoutMs: number, workerUrl = WORKER_URL): Extract {
+export function createExtractor(
+  timeoutMs: number,
+  workerUrl = WORKER_URL,
+  maxOutputBytes = Number.POSITIVE_INFINITY,
+): Extract {
   let running = 0;
   const waiting: Array<() => void> = [];
 
   const run: Extract = (data) =>
     new Promise((resolve, reject) => {
       const worker = new Worker(workerUrl, {
-        workerData: data,
+        workerData: { data, maxOutputBytes },
         resourceLimits: { maxOldGenerationSizeMb: MAX_HEAP_MB },
         // A library's warnings may quote the file, and must not reach the server's logs.
         stdout: true,
@@ -48,10 +52,14 @@ export function createExtractor(timeoutMs: number, workerUrl = WORKER_URL): Extr
         () => finish(() => reject(new FileError('That file took too long to read. Split it into smaller files.'))),
         timeoutMs,
       );
-      worker.once('message', (result: ConvertedText | { error: string | null }) =>
+      worker.once('message', (result: ConvertedText | { error: string | null; tooLarge?: boolean }) =>
         finish(() =>
           'error' in result
-            ? reject(new FileError(result.error ?? 'That file could not be read'))
+            ? reject(
+                result.tooLarge
+                  ? new FileTooLargeError()
+                  : new FileError(result.error ?? 'That file could not be read'),
+              )
             : resolve(result),
         ),
       );

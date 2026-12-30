@@ -12,7 +12,7 @@
 // A namespace import, unlike the server's `{ z }`, lets the bundler leave out zod's locales.
 import * as z from 'zod';
 import { MAX_HISTORY } from '../server/src/lib/conversation.js';
-import { convertTextFile, fileKind, type Source } from '../server/src/lib/formats.js';
+import { convertTextFile, FileTooLargeError, fileKind, type Source } from '../server/src/lib/formats.js';
 import { getIntegration, listIntegrations, runIntegration } from '../server/src/lib/integrations.js';
 import {
   NO_ANSWER,
@@ -704,7 +704,14 @@ export function createDemoBackend({
       if (bytes.length > MAX_UPLOAD_BYTES) {
         throw new Refusal(413, 'Upload too large');
       }
-      ({ text: content, source } = convertTextFile(file.name, bytes.toString('utf8')));
+      try {
+        ({ text: content, source } = convertTextFile(file.name, bytes.toString('utf8'), MAX_UPLOAD_BYTES));
+      } catch (error) {
+        if (error instanceof FileTooLargeError) {
+          throw new Refusal(413, error.message);
+        }
+        throw error;
+      }
       if (encoder.encode(content).byteLength > MAX_UPLOAD_BYTES) {
         throw new Refusal(413, 'That file holds too much text. Split it into smaller files.');
       }
