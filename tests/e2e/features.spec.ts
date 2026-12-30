@@ -508,13 +508,28 @@ test('a delayed briefing cannot reset the next session’s draft', async ({ page
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
 
   await signUp(page, uniqueEmail('briefing-first'));
+  await add(page, 'Private source', 'health', 'The private briefing code is 314159.');
   await openTab(page, 'Ask');
   await page.getByRole('link', { name: 'Saved notes and briefings' }).click();
-  const briefing = await holdResponse(page, '/api/notes', 'POST');
+  const briefingReady = deferred();
+  const releaseBriefing = deferred();
+  let briefingStatus: number | undefined;
+  await page.route('**/api/notes', async (route) => {
+    if (route.request().method() !== 'POST') {
+      await route.continue();
+      return;
+    }
+    const response = await route.fetch();
+    briefingStatus = response.status();
+    briefingReady.resolve();
+    await releaseBriefing.promise;
+    await route.fulfill({ response });
+  });
   await page.getByLabel('Heading').fill('Private original');
-  await page.getByLabel('What it should cover, one per line, up to 10').fill('Private question');
+  await page.getByLabel('What it should cover, one per line, up to 10').fill('What is the private briefing code?');
   await page.getByRole('button', { name: 'Write briefing' }).click();
-  await briefing.ready;
+  await briefingReady.promise;
+  expect(briefingStatus).toBe(201);
   await openTab(page, 'Account');
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
 
@@ -526,13 +541,13 @@ test('a delayed briefing cannot reset the next session’s draft', async ({ page
   await page.getByRole('link', { name: 'Saved notes and briefings' }).click();
   await page.getByLabel('Heading').fill('Next draft');
   await page.getByLabel('What it should cover, one per line, up to 10').fill('Next question');
-  briefing.release();
+  releaseBriefing.resolve();
   await page.waitForFunction(() => (window as SideEffectTestWindow).sideEffectFetchFinished?.briefing === true);
   await expect(page.getByRole('button', { name: 'Write briefing' })).toBeEnabled();
   await expect(page.getByLabel('Heading')).toHaveValue('Next draft');
   await expect(page.getByLabel('What it should cover, one per line, up to 10')).toHaveValue('Next question');
   await expect(page.locator('#status')).not.toContainText('Briefing saved');
-  await briefing.remove();
+  await page.unroute('**/api/notes');
 });
 
 test('a delayed restore cannot reset the next session’s account form', async ({ page }) => {

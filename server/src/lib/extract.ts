@@ -6,7 +6,7 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { TextItem } from 'pdfjs-dist/types/src/display/api.js';
 import { createWorker, type Worker as OcrWorker } from 'tesseract.js';
 
-import { appendRowsToText, BoundedText, FileError, fileKind, type ConvertedText } from './formats.js';
+import { BoundedText, FileError, fileKind, type ConvertedText } from './formats.js';
 
 /**
  * Reads the text of PDF and Office files and scans. Everything runs on this
@@ -239,7 +239,11 @@ function paragraphs(xml: string): string {
   let tables = 0;
   const endLine = (row = false): void => {
     const text = [...line, ...cell].join('');
-    lines.push(row ? text.replace(/[;\s]+$/, '') : text);
+    let end = text.length;
+    if (row) {
+      while (end > 0 && (text[end - 1] === ';' || /\s/.test(text[end - 1] as string))) end -= 1;
+    }
+    lines.push(text.slice(0, end));
     line = [];
     cell = [];
   };
@@ -329,9 +333,13 @@ function columnOf(reference: string): number {
   return [...letters].reduce((sum, letter) => sum * 26 + letter.charCodeAt(0) - 64, 0) - 1;
 }
 
-function sheetRows(xml: string, strings: string[], dates: boolean[], from1904: boolean): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
+interface SheetRow {
+  cells: Map<number, string>;
+  length: number;
+}
+
+function* sheetRows(xml: string, strings: string[], dates: boolean[], from1904: boolean): Generator<SheetRow> {
+  let row: SheetRow = { cells: new Map(), length: 0 };
   let cell = { column: 0, type: '', date: false };
   let current = '';
   let inValue = false;
@@ -356,13 +364,13 @@ function sheetRows(xml: string, strings: string[], dates: boolean[], from1904: b
       } else if ((cell.type === '' || cell.type === 'n') && cell.date && current !== '') {
         current = excelDate(Number(current), from1904);
       }
-      row[cell.column] = current;
+      row.cells.set(cell.column, current);
+      row.length = Math.max(row.length, cell.column + 1);
     } else if (name === 'row' && kind === 'close') {
-      rows.push(Array.from(row, (text) => text ?? ''));
-      row = [];
+      yield row;
+      row = { cells: new Map(), length: 0 };
     }
   }
-  return rows;
 }
 
 /** Orders `slide2.xml` before `slide10.xml`. */
@@ -390,13 +398,61 @@ function readWorkbook(xml: (name: string) => string, sheets: string[], maxOutput
   const output = new BoundedText(maxOutputBytes);
   let hasSheet = false;
   sheets.forEach((file, index) => {
-    const rows = sheetRows(xml(file), strings, dates, from1904);
-    if (!rows.some((row) => row.some((cell) => cell.trim() !== ''))) return;
-    if (hasSheet) output.append('\n');
-    const title = names.get(targets.get(file) ?? '') || String(index + 1);
-    output.append(`Sheet ${title}\n`);
-    appendRowsToText(output, rows);
-    hasSheet = true;
+    let header: SheetRow | undefined;
+    let labelled = false;
+    let started = false;
+    let emitted = false;
+    const start = (): void => {
+      if (hasSheet) output.append('\n');
+      const title = names.get(targets.get(file) ?? '') || String(index + 1);
+      output.append(`Sheet ${title}\n`);
+      hasSheet = true;
+      started = true;
+    };
+    const emit = (row: SheetRow): void => {
+      if (emitted) output.append('\n');
+      let first = true;
+      for (const [column, raw] of [...row.cells].sort(([a], [b]) => a - b)) {
+        const cell = raw.replace(/\s+/g, ' ').trim();
+        if (!cell) continue;
+        if (!first) output.append('; ');
+        first = false;
+        const label = labelled ? header?.cells.get(column) : undefined;
+        if (label) {
+          output.append(label.replace(/\s+/g, ' ').trim());
+          output.append(': ');
+        }
+        output.append(cell);
+      }
+      emitted = true;
+    };
+    for (const row of sheetRows(xml(file), strings, dates, from1904)) {
+      let filled = false;
+      for (const cell of row.cells.values()) {
+        if (/\S/.test(cell)) {
+          filled = true;
+          break;
+        }
+      }
+      if (!filled) continue;
+      if (!header) {
+        header = row;
+        continue;
+      }
+      if (!started) {
+        labelled = header.cells.size === header.length && [...header.cells.values()].every((raw) => {
+          const cell = raw.trim();
+          return cell !== '' && !/^[-$£€]?[\d.,/:\s-]+%?$/.test(cell);
+        });
+        start();
+        if (!labelled) emit(header);
+      }
+      emit(row);
+    }
+    if (header && !started) {
+      start();
+      emit(header);
+    }
   });
   return output.toString();
 }
