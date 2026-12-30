@@ -142,6 +142,82 @@ describe('Office files', () => {
     expect((await extractText(withBreaks)).text).toBe('One two\nthree\na b\nA footnote.');
   });
 
+  it('reads only internally related headers and footers referenced by the document', async () => {
+    const document = sampleZip({
+      'word/document.xml':
+        '<w:document><w:body><w:p><w:t>Body</w:t></w:p><w:sectPr>' +
+        "<w:headerReference r:id='header'/><w:footerReference r:id='footer'/>" +
+        "<w:headerReference r:id='header'/>" +
+        "<w:headerReference r:id='external'/><w:footerReference r:id='outside'/>" +
+        "<w:headerReference r:id='wrong-type'/><w:headerReference r:id='malformed'/>" +
+        "<w:headerReference r:id='backslash'/><w:headerReference r:id='query'/>" +
+        "<w:headerReference r:id='encoded-backslash'/><w:headerReference r:id='nul'/>" +
+        "<w:headerReference r:id='network-path'/><w:headerReference r:id='fragment'/>" +
+        "<w:headerReference r:id='not-xml'/><w:headerReference r:id='no-type'/>" +
+        "<w:headerReference r:id='no-target'/>" +
+        '<w:headerReference/><w:footerReference r:id="missing"/>' +
+        '</w:sectPr></w:body></w:document>',
+      'word/_rels/document.xml.rels':
+        '<Relationships>' +
+        "<Relationship Id='header' Type='urn:office/header' Target='parts/header-cover.xml'/>" +
+        "<Relationship Id='footer' Type='urn:office/footer' Target='/custom/appendix.xml'/>" +
+        "<Relationship Id='external' Type='urn:office/header' Target='https://example.test/header.xml' TargetMode='External'/>" +
+        "<Relationship Id='outside' Type='urn:office/footer' Target='../../../footer2.xml'/>" +
+        "<Relationship Id='wrong-type' Type='urn:office/image' Target='word/header2.xml'/>" +
+        "<Relationship Id='malformed' Type='urn:office/header' Target='header%ZZ.xml'/>" +
+        "<Relationship Id='backslash' Type='urn:office/header' Target='bad\\path.xml'/>" +
+        "<Relationship Id='query' Type='urn:office/header' Target='header.xml?download=1'/>" +
+        "<Relationship Id='encoded-backslash' Type='urn:office/header' Target='%5Cfile.xml'/>" +
+        "<Relationship Id='nul' Type='urn:office/header' Target='%00header.xml'/>" +
+        "<Relationship Id='network-path' Type='urn:office/header' Target='//example.test/header.xml'/>" +
+        "<Relationship Id='fragment' Type='urn:office/header' Target='#fragment'/>" +
+        "<Relationship Id='not-xml' Type='urn:office/header' Target='parts/header.txt'/>" +
+        "<Relationship Id='no-type' Target='parts/header-cover.xml'/>" +
+        "<Relationship Id='no-target' Type='urn:office/header'/>" +
+        "<Relationship Type='urn:office/header' Target='parts/header-cover.xml'/>" +
+        "<Relationship Id='unreferenced' Type='urn:office/header' Target='word/header2.xml'/>" +
+        '</Relationships>',
+      'word/parts/header-cover.xml': '<w:hdr><w:p><w:t>Header</w:t></w:p></w:hdr>',
+      'custom/appendix.xml': '<w:ftr><w:p><w:t>Footer</w:t></w:p></w:ftr>',
+      'word/header2.xml': '<w:hdr><w:p><w:t>Unreferenced</w:t></w:p></w:hdr>',
+      'footer2.xml': '<w:ftr><w:p><w:t>Outside</w:t></w:p></w:ftr>',
+    });
+    expect(await extractText(document)).toEqual({ text: 'Body\nHeader\nFooter', source: 'docx' });
+  });
+
+  it('reports an unreadable referenced Word part', async () => {
+    const archive = Buffer.from(
+      zipSync({
+        'word/document.xml': strToU8('<w:document><w:headerReference r:id="header"/></w:document>'),
+        'word/_rels/document.xml.rels': strToU8(
+          '<Relationships><Relationship Id="header" Type="urn:office/header" Target="../custom/header.xml"/></Relationships>',
+        ),
+        'custom/header.xml': strToU8('<w:hdr><w:p><w:t>Header text</w:t></w:p></w:hdr>'),
+      }),
+    );
+    const name = Buffer.from('custom/header.xml');
+    const nameOffset = archive.indexOf(name);
+    const headerOffset = nameOffset - 30;
+    const extraLength = archive.readUInt16LE(headerOffset + 28);
+    const compressedDataOffset = nameOffset + name.length + extraLength;
+    archive[compressedDataOffset] = (archive[compressedDataOffset] ?? 0) | 0x06;
+
+    await expect(extractText(archive)).rejects.toThrow('That file could not be read');
+  });
+
+  it('limits unpacked internally related Word parts', async () => {
+    const document = Buffer.from(
+      zipSync({
+        'word/document.xml': strToU8('<w:document><w:headerReference r:id="large"/></w:document>'),
+        'word/_rels/document.xml.rels': strToU8(
+          '<Relationships><Relationship Id="large" Type="urn:office/header" Target="../custom/large.xml"/></Relationships>',
+        ),
+        'custom/large.xml': new Uint8Array(101 * 1024 * 1024),
+      }),
+    );
+    await expect(extractText(document)).rejects.toThrow('too large once it is unpacked');
+  }, 30_000);
+
   it('keeps Word table rows separate even when cells or rows are empty', async () => {
     const document = sampleDocx(
       ['Before'],

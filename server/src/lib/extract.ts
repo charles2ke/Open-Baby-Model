@@ -222,6 +222,11 @@ function attribute(attributes: string, name: string): string | undefined {
   return found ? decodeEntities(found[1] as string) : undefined;
 }
 
+function relationshipAttribute(attributes: string, name: string): string | undefined {
+  const found = new RegExp(`(?:^|\\s)${name}=(["'])([\\s\\S]*?)\\1`).exec(attributes);
+  return found ? decodeEntities(found[2] as string) : undefined;
+}
+
 /**
  * The paragraphs of a Word document or a slide, one per line. A table row
  * becomes a single line, so that a value stays with the label beside it.
@@ -396,9 +401,60 @@ function readWorkbook(xml: (name: string) => string, sheets: string[], maxOutput
   return output.toString();
 }
 
+/** Reads only Word headers and footers referenced through internal relationships. */
+function referencedWordParts(document: string, relationships: string): string[] {
+  const targets = new Map<string, string>();
+  for (const { name, value } of xmlTokens(relationships)) {
+    if (name !== 'Relationship') continue;
+    const type = relationshipAttribute(value, 'Type') ?? '';
+    const id = relationshipAttribute(value, 'Id');
+    const target = relationshipAttribute(value, 'Target');
+    if (
+      !id ||
+      !target ||
+      (!type.endsWith('/header') && !type.endsWith('/footer')) ||
+      (relationshipAttribute(value, 'TargetMode') ?? '').toLowerCase() === 'external'
+    ) {
+      continue;
+    }
+    if (target.includes('\\') || target.includes('?')) continue;
+    let decodedTarget: string;
+    try {
+      decodedTarget = decodeURIComponent(target.split('#', 1)[0] as string);
+    } catch {
+      continue;
+    }
+    if (
+      !decodedTarget ||
+      decodedTarget.includes('\\') ||
+      decodedTarget.includes('\0') ||
+      decodedTarget.startsWith('//')
+    ) {
+      continue;
+    }
+    const part = path.posix.normalize(
+      decodedTarget.startsWith('/') ? decodedTarget.slice(1) : path.posix.join('word', decodedTarget),
+    );
+    if (part === '..' || part.startsWith('../') || !part.endsWith('.xml')) continue;
+    targets.set(id, part);
+  }
+
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (const { name, kind, value } of xmlTokens(document)) {
+    if ((name !== 'headerReference' && name !== 'footerReference') || kind === 'close') continue;
+    const part = targets.get(relationshipAttribute(value, 'r:id') ?? '');
+    if (part && !seen.has(part)) {
+      parts.push(part);
+      seen.add(part);
+    }
+  }
+  return parts;
+}
+
 /** The parts of an Office file that hold its text. */
 const OFFICE_PART =
-  /^(?:word\/(?:document|footnotes|endnotes)|ppt\/(?:slides\/slide|notesSlides\/notesSlide)\d+|xl\/(?:workbook|sharedStrings|styles|worksheets\/sheet\d+))\.xml$|^xl\/_rels\/workbook\.xml\.rels$/;
+  /^(?:word\/(?:document|footnotes|endnotes)|ppt\/(?:slides\/slide|notesSlides\/notesSlide)\d+|xl\/(?:workbook|sharedStrings|styles|worksheets\/sheet\d+))\.xml$|^word\/_rels\/document\.xml\.rels$|^xl\/_rels\/workbook\.xml\.rels$/;
 
 function readOffice(data: Uint8Array, maxOutputBytes: number): ConvertedText {
   let unzipped = 0;
@@ -423,7 +479,33 @@ function readOffice(data: Uint8Array, maxOutputBytes: number): ConvertedText {
   const parts = (prefix: string): string[] =>
     Object.keys(files).filter((name) => name.startsWith(prefix)).sort(byNumber);
   if (files['word/document.xml']) {
-    const text = ['document', 'footnotes', 'endnotes'].map((part) => paragraphs(xml(`word/${part}.xml`)));
+    const document = xml('word/document.xml');
+    const relatedParts = referencedWordParts(document, xml('word/_rels/document.xml.rels'));
+    const missingParts = new Set(relatedParts.filter((part) => !files[part]));
+    if (missingParts.size > 0) {
+      try {
+        const relatedFiles = unzipSync(data, {
+          filter: ({ name, originalSize }) => {
+            if (!missingParts.has(name)) return false;
+            unzipped += originalSize;
+            if (unzipped > MAX_UNZIPPED_BYTES) {
+              throw new FileError('That file is too large once it is unpacked');
+            }
+            return true;
+          },
+        });
+        Object.assign(files, relatedFiles);
+      } catch (error) {
+        throw error instanceof FileError ? error : new FileError('That file could not be read');
+      }
+    }
+    const related = relatedParts.map((part) => paragraphs(xml(part)));
+    const text = [
+      paragraphs(document),
+      ...related,
+      paragraphs(xml('word/footnotes.xml')),
+      paragraphs(xml('word/endnotes.xml')),
+    ];
     return { text: text.filter(Boolean).join('\n'), source: 'docx' };
   }
   const slides = parts('ppt/slides/');
