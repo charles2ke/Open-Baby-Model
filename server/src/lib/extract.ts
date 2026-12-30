@@ -134,17 +134,21 @@ async function readPdf(data: Uint8Array): Promise<ConvertedText> {
         `${scanned.length} pages of that PDF have no text and would need OCR, which is limited to ${MAX_OCR_PAGES} pages. Split it into smaller files.`,
       );
     }
+    let recognised = false;
     for (const number of scanned) {
       ocr ??= await startOcr();
       const page = await pdf.getPage(number);
       const text = await recognise(ocr, await renderPage(page));
       // The page's own few characters are kept when OCR finds nothing more.
-      pages[number - 1] = text || (pages[number - 1] as string);
+      if (text) {
+        pages[number - 1] = text;
+        recognised = true;
+      }
       page.cleanup();
     }
     return {
       text: pages.some(Boolean) ? pages.map((text) => `${text}\n${PAGE_END}`).join('') : '',
-      source: scanned.length === pages.length ? 'scan' : 'pdf',
+      source: recognised ? 'scan' : 'pdf',
     };
   } catch (error) {
     if (error instanceof FileError) {
