@@ -190,6 +190,10 @@ export function registerSecurityRoutes(app: Express, deps: SecurityDeps): void {
           }).catch(() => undefined)
         : undefined;
     const credential = verification?.registrationInfo?.credential;
+    if (!store.getSession(req.sessionToken as string)) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
     if (!parsed.success || !credential || !store.getUserById(user.id) || security.findPasskey(credential.id)) {
       res.status(400).json({ error: 'That passkey could not be added. Please try again.' });
       return;
