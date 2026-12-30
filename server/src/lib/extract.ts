@@ -328,7 +328,7 @@ function sheetRows(xml: string, strings: string[], dates: boolean[], from1904: b
         current = strings[Number(current)] ?? '';
       } else if (cell.type === 'b') {
         current = current === '1' ? 'yes' : 'no';
-      } else if (cell.type === '' && cell.date && current !== '') {
+      } else if ((cell.type === '' || cell.type === 'n') && cell.date && current !== '') {
         current = excelDate(Number(current), from1904);
       }
       row[cell.column] = current;
