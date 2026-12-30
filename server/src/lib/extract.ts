@@ -317,8 +317,9 @@ function sheetRows(xml: string, strings: string[], dates: boolean[], from1904: b
     } else if (name === 'v' || name === 't') {
       inValue = kind === 'open';
     } else if (name === 'c' && kind === 'open') {
+      const reference = attribute(value, 'r');
       cell = {
-        column: columnOf(attribute(value, 'r') ?? ''),
+        column: reference === undefined ? row.length : columnOf(reference),
         type: attribute(value, 't') ?? '',
         date: dates[Number(attribute(value, 's') ?? 0)] ?? false,
       };
