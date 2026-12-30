@@ -10,7 +10,7 @@ export interface Reminder {
   page?: number;
   /** Untrusted text quoted from the document. */
   excerpt: string;
-  /** The date the sentence gives, as `YYYY-MM-DD`. */
+  /** The date the sentence gives, as `YYYY-MM-DD` or `YYYY-MM` for month-only dates. */
   date: string;
 }
 
@@ -43,8 +43,8 @@ function monthNumber(name: string): number {
 
 /**
  * The dates in a sentence, with where they are. As on a timeline, `5/6/2027`
- * is read as month/day/year unless its first number cannot be a month. A
- * month without a day stands for its last day.
+ * is read as month/day/year unless its first number cannot be a month.
+ * Month-only dates remain month precision instead of becoming a fabricated day.
  */
 function datesIn(sentence: string): Array<{ index: number; date: string }> {
   return [...sentence.matchAll(DATE)].flatMap((match) => {
@@ -58,8 +58,11 @@ function datesIn(sentence: string): Array<{ index: number; date: string }> {
         : isoDate(Number(y2), Number(a), Number(b));
     } else if (name3) {
       const month = monthNumber(name3);
-      const lastDay = new Date(Date.UTC(Number(y3), month, 0)).getUTCDate();
-      date = isoDate(Number(y3), month, d3 ? Number(d3) : lastDay);
+      date = d3
+        ? isoDate(Number(y3), month, Number(d3))
+        : Number(y3) >= 1000
+          ? `${String(Number(y3)).padStart(4, '0')}-${String(month).padStart(2, '0')}`
+          : undefined;
     } else {
       date = isoDate(Number(y4), monthNumber(name4 as string), Number(d4));
     }

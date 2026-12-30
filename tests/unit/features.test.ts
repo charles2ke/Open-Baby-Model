@@ -210,11 +210,12 @@ describe('files, search, notes and backups', () => {
       'The passport was issued on 1 May 2020 and expires on 1 May 2030. The certificate is valid until February 2028. ' +
         'Payment is due 15/06/2027. The licence must be renewed by 03/04/2027. Insurance expiry: 2027-12-31. ' +
         'The lease ends on March 5, 2029. The visa expires on 31 February 2028. The course ended in May 2019. ' +
-        'On 4 July 2026 the policy was renewed.',
+        'On 4 July 2026 the policy was renewed. A legacy archive expires in February 0999. ' +
+        'The leap licence expires on 29 February 2028. The invalid leap licence expires on 29 February 2027.',
     );
     const { reminders } = (await authed(app, 'get', '/api/reminders', ada).expect(200)).body;
     expect(reminders.map(({ date }: { date: string }) => date)).toEqual([
-      '2026-07-04', '2027-03-04', '2027-06-15', '2027-12-31', '2028-02-29', '2029-03-05', '2030-05-01',
+      '2026-07-04', '2027-03-04', '2027-06-15', '2027-12-31', '2028-02', '2028-02-29', '2029-03-05', '2030-05-01',
     ]);
     expect((await authed(app, 'get', '/api/reminders', eve)).body.reminders).toEqual([]);
   });

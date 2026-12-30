@@ -145,7 +145,8 @@ can read a chunk that belongs to another account.
 - **Search inside documents** — finds the passages holding all of your words, in
   any of their forms, and highlights them.
 - **Dates to act on** — lists the expiry, renewal and due dates your documents
-  state, each with its sentence. Nothing is sent to remind you.
+  state, each with its sentence. Exact dates stay exact; month-only deadlines
+  remain month-level. Nothing is sent to remind you.
 - **Repeats pointed out** — adding a document that repeats another one, or most
   of it, says so. Both are kept; versions of a document are not tracked. To
   bound the work, the check examines at most 100 recent documents and 5,242,880

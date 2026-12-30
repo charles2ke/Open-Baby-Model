@@ -1467,13 +1467,63 @@ async function searchInside() {
 
 /** How far off a date such as `2027-03-31` is, counted in the visitor's own calendar days. */
 function daysUntil(date) {
-  const [year, month, day] = date.split('-').map(Number);
+  const exact = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!exact) {
+    return null;
+  }
+  const [, yearText, monthText, dayText] = exact;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  if (year < 1000 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const target = new Date(Date.UTC(year, month - 1, day));
+  if (target.getUTCFullYear() !== year || target.getUTCMonth() !== month - 1 || target.getUTCDate() !== day) {
+    return null;
+  }
   const now = new Date();
   return Math.round((Date.UTC(year, month - 1, day) - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86_400_000);
 }
 
+/** Gives month-only dates month precision and identifies past, current or future months. */
+function monthStatus(date, now = new Date()) {
+  const match = /^(\d{4})-(\d{2})$/.exec(date);
+  if (!match) {
+    return null;
+  }
+  const [, yearText, monthText] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  if (year < 1000 || month < 1 || month > 12) {
+    return null;
+  }
+  const value = year * 100 + month;
+  const current = now.getFullYear() * 100 + now.getMonth() + 1;
+  return value < current ? 'past' : value > current ? 'future' : 'current';
+}
+
 function whenText(date) {
+  if (/^\d{4}-\d{2}$/.test(date)) {
+    const [year, month] = date.split('-').map(Number);
+    const status = monthStatus(date);
+    if (status === null) {
+      return date;
+    }
+    const shown = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'long' })
+      .format(new Date(year, month - 1, 1));
+    if (status === 'past') {
+      return `${shown}, in the past`;
+    }
+    if (status === 'current') {
+      return `${shown}, this month`;
+    }
+    return `${shown}, upcoming`;
+  }
   const days = daysUntil(date);
+  if (days === null) {
+    return date;
+  }
   const [year, month, day] = date.split('-').map(Number);
   const shown = formatDate(new Date(year, month - 1, day));
   if (days === 0) {
@@ -1489,13 +1539,17 @@ async function refreshDates() {
   if (state.csrfToken !== token) {
     return;
   }
-  const upcoming = reminders.filter(({ date }) => daysUntil(date) >= 0);
-  const passed = reminders.filter(({ date }) => daysUntil(date) < 0).reverse();
+  const now = new Date();
+  const statusOf = (date) => monthStatus(date, now) ?? (
+    daysUntil(date) !== null && daysUntil(date) < 0 ? 'past' : 'future'
+  );
+  const upcoming = reminders.filter(({ date }) => statusOf(date) !== 'past');
+  const passed = reminders.filter(({ date }) => statusOf(date) === 'past').reverse();
   $('date-list').replaceChildren(
     ...(reminders.length > 0
       ? [...upcoming, ...passed].map((reminder) => {
           const item = passageItem(reminder, [reminder.excerpt], whenText(reminder.date), 'The sentence with this date is highlighted.');
-          item.querySelector('.badge').classList.toggle('pending', daysUntil(reminder.date) < 0);
+          item.querySelector('.badge').classList.toggle('pending', statusOf(reminder.date) === 'past');
           return item;
         })
       : [emptyItem('Your documents state no expiry, renewal or due dates.')]),

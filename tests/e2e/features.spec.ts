@@ -220,7 +220,18 @@ test('questions keep to the documents chosen, follow each other up, and are kept
 
 test('finds words inside documents, lists dates to act on and points out repeats', async ({ page }) => {
   await signUp(page, uniqueEmail('search'));
-  const statement = 'The boiler was serviced in spring. The engineer found no leaks.\nThe boiler warranty expires on 31 March 2099.';
+  const now = new Date();
+  const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const monthOnly = (offset: number) => {
+    const date = new Date(now.getFullYear(), now.getMonth() + offset, 1);
+    return `${monthNames[date.getMonth()] } ${date.getFullYear()}`;
+  };
+  const statement =
+    'The boiler was serviced in spring. The engineer found no leaks.\n' +
+    'The boiler warranty expires on 31 March 2099.\n' +
+    `The past certificate expires in ${monthOnly(-1)}.\n` +
+    `The current certificate expires in ${monthOnly(0)}.\n` +
+    `The future certificate expires in ${monthOnly(1)}.`;
   await add(page, 'Boiler', 'other', statement);
   await add(page, 'Passport', 'other', 'The passport expired on 2 May 2020. <b>Not markup</b> boiler.');
   await add(page, 'Boiler, June', 'other', `${statement}\nA new valve was fitted.`);
@@ -239,9 +250,21 @@ test('finds words inside documents, lists dates to act on and points out repeats
 
   await openTab(page, 'Documents');
   await page.getByRole('link', { name: 'Dates to act on' }).click();
-  await expect(page.locator('#date-list > li')).toHaveCount(3);
-  await expect(page.locator('#date-list > li').first()).toContainText(/in [\d.,\s]+ days/);
-  await expect(page.locator('#date-list > li').last()).toContainText('days ago');
+  await expect(page.locator('#date-list > li')).toHaveCount(9);
+  const exactFuture = page.locator('#date-list > li').filter({ hasText: 'The boiler warranty expires on 31 March 2099.' }).first();
+  await expect(exactFuture).toContainText(/in [\d.,\s]+ days/);
+  const exactPast = page.locator('#date-list > li').filter({ hasText: 'The passport expired on 2 May 2020.' });
+  await expect(exactPast).toContainText('days ago');
+
+  const pastMonth = page.locator('#date-list > li').filter({ hasText: 'The past certificate expires in' }).first();
+  await expect(pastMonth.locator('.badge')).toContainText(/in the past/);
+  await expect(pastMonth.locator('.badge')).toHaveClass(/pending/);
+  const currentMonth = page.locator('#date-list > li').filter({ hasText: 'The current certificate expires in' }).first();
+  await expect(currentMonth.locator('.badge')).toContainText(/this month/);
+  await expect(currentMonth.locator('.badge')).not.toHaveClass(/pending/);
+  const futureMonth = page.locator('#date-list > li').filter({ hasText: 'The future certificate expires in' }).first();
+  await expect(futureMonth.locator('.badge')).toContainText(/upcoming/);
+  await expect(futureMonth.locator('.badge')).not.toHaveClass(/pending/);
   await expect(page.locator('#date-list b')).toHaveCount(0);
   // No new page is wider than a phone.
   await page.setViewportSize({ width: 360, height: 740 });
