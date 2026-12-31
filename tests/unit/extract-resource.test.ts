@@ -44,7 +44,7 @@ describe('Office extraction resources', () => {
         '</worksheet>',
     });
     expect(await extractText(workbook)).toEqual({
-      text: 'Sheet 1\nName; [column 3] Extra\nAda; [column 3] new; implicit\nSheet 2\nName: one; Value: two; [column 4] extra',
+      text: 'Sheet 1\nName; [column 3] Extra\nAda; [column 3] new; implicit\nSheet 2\nName; Value\none; two; [column 4] extra',
       source: 'xlsx',
     });
   });
@@ -58,5 +58,24 @@ describe('Office extraction resources', () => {
     await expect(extractText(workbook, Buffer.byteLength(text))).resolves.toEqual({ text, source: 'xlsx' });
     await expect(extractText(workbook, Buffer.byteLength(text) - 1)).rejects.toBeInstanceOf(FileTooLargeError);
     expect(() => convertTextFile('a.csv', 'Label,Other\n😀,x', 10)).toThrow(FileTooLargeError);
+  });
+
+  it('limits UTF-8 output cumulatively while reading Word paragraphs and slide notes', async () => {
+    const word = sampleDocx(['First 😀', 'Second paragraph']);
+    const wordText = 'First 😀\nSecond paragraph';
+    await expect(extractText(word, Buffer.byteLength(wordText))).resolves.toMatchObject({ text: wordText });
+    await expect(extractText(word, Buffer.byteLength(wordText) - 1)).rejects.toBeInstanceOf(FileTooLargeError);
+
+    const presentation = sampleZip({
+      'ppt/slides/slide1.xml': '<p:sld><a:p><a:t>Slide body</a:t></a:p></p:sld>',
+      'ppt/notesSlides/notesSlide1.xml': '<p:notes><a:p><a:t>Speaker note</a:t></a:p></p:notes>',
+    });
+    const presentationText = 'Slide 1\nSlide body\nSpeaker note';
+    await expect(extractText(presentation, Buffer.byteLength(presentationText))).resolves.toMatchObject({
+      text: presentationText,
+    });
+    await expect(extractText(presentation, Buffer.byteLength(presentationText) - 1)).rejects.toBeInstanceOf(
+      FileTooLargeError,
+    );
   });
 });

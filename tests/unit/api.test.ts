@@ -252,7 +252,7 @@ describe('api', () => {
   it('enforces CSV and XLSX output budgets at the HTTP boundary', async () => {
     const csvValue = '😀'.repeat(63);
     const csvContent = `A,B\n${csvValue},${csvValue}`;
-    const csvExpected = `A: ${csvValue}; B: ${csvValue}`;
+    const csvExpected = `A; B\n${csvValue}; ${csvValue}`;
     const csvLimit = Buffer.byteLength(csvExpected, 'utf8');
     const csvApp = createApp({
       config: testConfig({ maxUploadBytes: csvLimit }),
@@ -268,7 +268,7 @@ describe('api', () => {
     expect(Buffer.byteLength(storedCsv.body.document.content, 'utf8')).toBe(csvLimit);
     await authed(csvApp, 'post', '/api/documents', csvSession)
       .field('category', 'other')
-      .attach('file', Buffer.from(`${'A'.repeat(250)},B\nx,y\nx,y`), 'expanded.csv')
+      .attach('file', Buffer.from(`A,B\n${'x'.repeat(250)},${'y'.repeat(250)}\nx,y`), 'expanded.csv')
       .expect(413, { error: 'That file holds too much text. Split it into smaller files.' });
 
     const workbook = (first: string, second?: string): Buffer =>

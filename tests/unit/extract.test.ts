@@ -20,17 +20,23 @@ describe('file kinds', () => {
 describe('text conversions', () => {
   it('names each cell of a table by its column', () => {
     expect(convertTextFile('policies.csv', '\uFEFFPolicy;Premium;Note\nHome;240;\nCar;310;"No;\nclaims"')).toEqual({
-      text: 'Policy: Home; Premium: 240\nPolicy: Car; Premium: 310; Note: No; claims',
+      text: 'Policy; Premium; Note\nHome; 240\nCar; 310; No; claims',
       source: 'csv',
     });
     expect(rowsToText([['2024', '10'], ['2025', '20']])).toBe('2024; 10\n2025; 20');
-    expect(rowsToText([['Name'], ['Ada', 'extra']])).toBe('Name: Ada; extra');
-    expect(rowsToText([['Name'], [' '], ['Ada'], ['']])).toBe('Name: Ada');
+    expect(rowsToText([['Name'], ['Ada', 'extra']])).toBe('Name\nAda; extra');
+    expect(rowsToText([['Name'], [' '], ['Ada'], ['']])).toBe('Name\nAda');
     expect(rowsToText([])).toBe('');
   });
 
-  it('limits CSV output before repeated column labels amplify it', () => {
+  it('limits the rendered CSV text', () => {
     expect(() => convertTextFile('table.csv', 'A,B\n😀,😀', 10)).toThrow(FileTooLargeError);
+  });
+
+  it('keeps an ambiguous all-text first CSV row as data', () => {
+    expect(convertTextFile('people.csv', 'Alice,approved\nBob,denied').text).toBe(
+      'Alice; approved\nBob; denied',
+    );
   });
 
   it('keeps a text file that holds no columns as it is', () => {
@@ -82,10 +88,22 @@ describe('PDF files', () => {
     ]);
   });
 
+  it('limits text pages as they are extracted', async () => {
+    await expect(extractText(samplePdf([['This page has enough text.']]), 4)).rejects.toBeInstanceOf(
+      FileTooLargeError,
+    );
+  });
+
   it('reads scanned pages with OCR, and keeps the text of the others', async () => {
     const { text, source } = await extractText(await scannedPdf([['Certificate of insurance'], []]));
     expect(source).toBe('scan');
     expect(text).toContain('Certificate of insurance');
+  }, 60_000);
+
+  it('limits PDF output after OCR replaces scanned-page text', async () => {
+    await expect(extractText(await scannedPdf([['Certificate of insurance']]), 10)).rejects.toBeInstanceOf(
+      FileTooLargeError,
+    );
   }, 60_000);
 
   it('refuses damaged, empty, oversized and protected files', async () => {
@@ -124,6 +142,10 @@ describe('images', () => {
     const image = sampleImage(['x']).subarray(0, 60);
     await expect(extractText(image)).rejects.toBeInstanceOf(FileError);
   }, 60_000);
+});
+
+it('limits OCR output before returning it to the server thread', async () => {
+  await expect(extractText(sampleImage(['A long line of words']), 4)).rejects.toBeInstanceOf(FileTooLargeError);
 });
 
 describe('Office files', () => {
@@ -271,6 +293,16 @@ describe('Office files', () => {
         }),
       ),
     ).toEqual({ text: 'Slide 1\nFirst\nSlide 2\nLast\nSay hello', source: 'pptx' });
+  });
+
+  it('keeps empty slide headings while bounding following slide text', async () => {
+    const presentation = sampleZip({
+      'ppt/slides/slide1.xml': '<p:sld/>',
+      'ppt/slides/slide2.xml': '<p:sld><a:p><a:t>Following slide</a:t></a:p></p:sld>',
+    });
+    await expect(extractText(presentation, Buffer.byteLength('Slide 1\n\nSlide 2\nFollowing slide'))).resolves.toMatchObject({
+      text: 'Slide 1\n\nSlide 2\nFollowing slide',
+    });
   });
 
   it('reads presentation slides in slide-list relationship order', async () => {
@@ -437,6 +469,60 @@ describe('Office files', () => {
         '[column 2] 2025-01-01 12:00; 7; 1e+300\nSheet 2\nAlone',
     );
     expect((await extractText(workbook('date1904="1"'))).text).toContain('2029-01-02');
+    expect((await extractText(workbook("date1904='true'"))).text).toContain('2029-01-02');
+  });
+
+  it('reads single-quoted worksheet attributes and renders time and duration styles without dates', async () => {
+    const workbook = sampleZip({
+      'xl/workbook.xml': '<workbook><workbookPr date1904="1"/><sheets><sheet name="Times" r:id="rId1"/></sheets></workbook>',
+      'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+      'xl/styles.xml':
+        '<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="20"/><xf numFmtId="46"/><xf numFmtId="14"/></cellXfs></styleSheet>',
+      'xl/sharedStrings.xml': '<sst><si><t>Start</t></si></sst>',
+      'xl/worksheets/sheet1.xml':
+        "<worksheet><sheetData><row><c r='A1' t='s'><v>0</v></c></row>" +
+        "<row><c r='A2' s='1'><v>0.5</v></c><c r='C2' s='2'><v>1.5</v></c></row>" +
+        "<row><c r='A3' s='3'><v>45658</v></c></row></sheetData></worksheet>",
+    });
+    expect((await extractText(workbook)).text).toBe(
+      'Sheet Times\nStart\n12:00; [column 3] 36:00:00\n2029-01-02',
+    );
+  });
+
+  it('keeps an ambiguous all-text first worksheet row as data', async () => {
+    const workbook = sampleZip({
+      'xl/sharedStrings.xml': '<sst><si><t>Alice</t></si><si><t>approved</t></si><si><t>Bob</t></si><si><t>denied</t></si></sst>',
+      'xl/worksheets/sheet1.xml':
+        '<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row>' +
+        '<row><c t="s"><v>2</v></c><c t="s"><v>3</v></c></row></sheetData></worksheet>',
+    });
+    expect((await extractText(workbook)).text).toBe('Sheet 1\nAlice; approved\nBob; denied');
+  });
+
+  it('renders custom times and elapsed durations without inventing dates', async () => {
+    const workbook = sampleZip({
+      'xl/styles.xml':
+        '<styleSheet><numFmts>' +
+        '<numFmt numFmtId="164" formatCode="h:mm"/>' +
+        '<numFmt numFmtId="165" formatCode="[h]:mm:ss"/>' +
+        '<numFmt numFmtId="166" formatCode="mm:ss"/>' +
+        '<numFmt numFmtId="167" formatCode="[m]:ss"/>' +
+        '<numFmt numFmtId="168" formatCode="yyyy"/>' +
+        '<numFmt numFmtId="169" formatCode="h"/>' +
+        '</numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/>' +
+        '<xf numFmtId="166"/><xf numFmtId="167"/><xf numFmtId="47"/><xf numFmtId="168"/>' +
+        '<xf numFmtId="169"/>' +
+        '</cellXfs></styleSheet>',
+      'xl/worksheets/sheet1.xml':
+        '<worksheet><sheetData><row>' +
+        '<c s="1"><v>0.5</v></c><c s="2"><v>1.5</v></c><c s="3"><v>0.500694444</v></c>' +
+        '<c s="4"><v>1.5</v></c><c s="5"><v>0.500694444</v></c><c><v>42</v></c>' +
+        '<c s="6"><v>1e300</v></c><c s="1"><v>Infinity</v></c><c s="7"><v>-0.5</v></c>' +
+        '</row></sheetData></worksheet>',
+    });
+    expect((await extractText(workbook)).text).toBe(
+      'Sheet 1\n12:00; 36:00:00; 01:00; 2160:00; 0100.0; 42; 1e+300; Infinity; -12',
+    );
   });
 
   it('reads a workbook that has nothing but a sheet', async () => {

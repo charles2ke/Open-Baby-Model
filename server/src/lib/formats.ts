@@ -63,30 +63,14 @@ export function fileKind(data: Uint8Array): FileKind | undefined {
 }
 
 /**
- * Turns table rows into one line per row, each cell named by its column, so
- * that a quoted row still says what its values mean: `Policy: Home; Premium: 240`.
- * The first row names the columns when every cell in it is a label.
+ * Turns table rows into one line per row, keeping values together and marking
+ * sparse columns without guessing whether the first row is a header.
  */
 export function appendRowsToText(output: BoundedText, rows: string[][]): boolean {
   const isFilled = (row: string[]): boolean => row.some((cell) => /\S/.test(cell));
-  const first = rows.findIndex(isFilled);
-  if (first < 0) return false;
-  let hasBody = false;
-  for (let index = first + 1; index < rows.length; index += 1) {
-    if (isFilled(rows[index])) {
-      hasBody = true;
-      break;
-    }
-  }
   const normalise = (cell: string): string => cell.replace(/\s+/g, ' ').trim();
-  const header = rows[first];
-  const labelled = hasBody && header.every((raw) => {
-    const cell = raw.trim();
-    return cell !== '' && !/^[-$£€]?[\d.,/:\s-]+%?$/.test(cell);
-  });
   let emitted = false;
-  for (let rowIndex = labelled ? first + 1 : first; rowIndex < rows.length; rowIndex += 1) {
-    const row = rows[rowIndex];
+  for (const row of rows) {
     if (!isFilled(row)) continue;
     if (emitted) output.append('\n');
     let first = true;
@@ -96,10 +80,7 @@ export function appendRowsToText(output: BoundedText, rows: string[][]): boolean
       if (!cell) return;
       if (!first) output.append('; ');
       first = false;
-      if (labelled && header[index]) {
-        output.append(normalise(header[index] as string));
-        output.append(': ');
-      } else if (index > previousColumn + 1) {
+      if (index > previousColumn + 1) {
         output.append(`[column ${index + 1}] `);
       }
       output.append(cell);

@@ -12,7 +12,7 @@ describe('unlabelled table column identities', () => {
 
   it('marks an unlabelled extra CSV column after labelled cells and a gap', () => {
     expect(convertTextFile('people.csv', 'Name,Other\nAda,,extra').text).toBe(
-      'Name: Ada; [column 3] extra',
+      'Name; Other\nAda; [column 3] extra',
     );
   });
 

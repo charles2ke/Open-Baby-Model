@@ -6,7 +6,7 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { TextItem } from 'pdfjs-dist/types/src/display/api.js';
 import { createWorker, type Worker as OcrWorker } from 'tesseract.js';
 
-import { BoundedText, FileError, fileKind, type ConvertedText } from './formats.js';
+import { BoundedText, FileError, FileTooLargeError, fileKind, type ConvertedText } from './formats.js';
 
 /**
  * Reads the text of PDF and Office files and scans. Everything runs on this
@@ -197,7 +197,7 @@ function imageDimensions(data: Uint8Array): ImageDimensions | undefined {
   return webpDimensions(data);
 }
 
-async function readImage(data: Uint8Array): Promise<ConvertedText> {
+async function readImage(data: Uint8Array, maxOutputBytes: number): Promise<ConvertedText> {
   const dimensions = imageDimensions(data);
   if (
     !dimensions ||
@@ -211,8 +211,11 @@ async function readImage(data: Uint8Array): Promise<ConvertedText> {
   }
   const ocr = await startOcr();
   try {
-    return { text: await recognise(ocr, Buffer.from(data)), source: 'scan' };
-  } catch {
+    const output = new BoundedText(maxOutputBytes);
+    output.append(await recognise(ocr, Buffer.from(data)));
+    return { text: output.toString(), source: 'scan' };
+  } catch (error) {
+    if (error instanceof FileError) throw error;
     throw new FileError('That image could not be read');
   } finally {
     await ocr.terminate();
@@ -243,7 +246,7 @@ async function renderPage(page: PdfPage): Promise<Buffer> {
   return canvas.toBuffer('image/png');
 }
 
-async function readPdf(data: Uint8Array): Promise<ConvertedText> {
+async function readPdf(data: Uint8Array, maxOutputBytes: number): Promise<ConvertedText> {
   const assets = path.dirname(require.resolve('pdfjs-dist/package.json'));
   const loading = getDocument({
     // pdf.js takes ownership of the bytes it is given, and refuses a Node Buffer.
@@ -263,6 +266,7 @@ async function readPdf(data: Uint8Array): Promise<ConvertedText> {
     }
     const pages: string[] = [];
     const scanned: number[] = [];
+    let pageBytes = 0;
     for (let number = 1; number <= pdf.numPages; number += 1) {
       const page = await pdf.getPage(number);
       const text = await pageText(page);
@@ -270,6 +274,8 @@ async function readPdf(data: Uint8Array): Promise<ConvertedText> {
         scanned.push(number);
       }
       pages.push(text);
+      pageBytes += Buffer.byteLength(text, 'utf8') + Buffer.byteLength(`\n${PAGE_END}`, 'utf8');
+      if (pageBytes > maxOutputBytes) throw new FileTooLargeError();
       page.cleanup();
     }
     if (scanned.length > MAX_OCR_PAGES) {
@@ -284,13 +290,17 @@ async function readPdf(data: Uint8Array): Promise<ConvertedText> {
       const text = await recognise(ocr, await renderPage(page));
       // The page's own few characters are kept when OCR finds nothing more.
       if (text) {
+        pageBytes += Buffer.byteLength(text, 'utf8') - Buffer.byteLength(pages[number - 1] as string, 'utf8');
+        if (pageBytes > maxOutputBytes) throw new FileTooLargeError();
         pages[number - 1] = text;
         recognised = true;
       }
       page.cleanup();
     }
+    const output = new BoundedText(maxOutputBytes);
+    for (const text of pages) output.append(`${text}\n${PAGE_END}`);
     return {
-      text: pages.some(Boolean) ? pages.map((text) => `${text}\n${PAGE_END}`).join('') : '',
+      text: output.toString(),
       source: recognised ? 'scan' : 'pdf',
     };
   } catch (error) {
@@ -374,19 +384,25 @@ function relationshipAttribute(attributes: string, name: string): string | undef
  * The paragraphs of a Word document or a slide, one per line. A table row
  * becomes a single line, so that a value stays with the label beside it.
  */
-function paragraphs(xml: string): string {
-  const lines: string[] = [];
+function paragraphs(xml: string, maxOutputBytes: number): string {
+  const output = new BoundedText(maxOutputBytes);
   let line: string[] = [];
   let cell: string[] = [];
   let inText = false;
   let tables = 0;
+  let emitted = false;
   const endLine = (row = false): void => {
     const text = [...line, ...cell].join('');
     let end = text.length;
     if (row) {
       while (end > 0 && (text[end - 1] === ';' || /\s/.test(text[end - 1] as string))) end -= 1;
     }
-    lines.push(text.slice(0, end));
+    const trimmed = text.slice(0, end).trim();
+    if (trimmed) {
+      if (emitted) output.append('\n');
+      output.append(trimmed);
+      emitted = true;
+    }
     line = [];
     cell = [];
   };
@@ -414,30 +430,51 @@ function paragraphs(xml: string): string {
     }
   }
   endLine();
-  return lines.join('\n')
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join('\n');
+  return output.toString();
 }
 
-/** Number formats that Excel has built in for dates and times. */
-const isBuiltInDate = (id: number): boolean => (id >= 14 && id <= 22) || (id >= 45 && id <= 47);
+type ExcelStyle = { kind: 'date' | 'time' | 'duration'; format: string } | undefined;
 
-/** Which cell styles of a workbook show their number as a date. */
-function dateStyles(xml: string): boolean[] {
-  const custom = new Map<number, boolean>();
-  const styles: boolean[] = [];
+const BUILT_IN_FORMATS: Record<number, ExcelStyle> = {
+  14: { kind: 'date', format: 'm/d/yy' },
+  15: { kind: 'date', format: 'd-mmm-yy' },
+  16: { kind: 'date', format: 'd-mmm' },
+  17: { kind: 'date', format: 'mmm-yy' },
+  18: { kind: 'time', format: 'h:mm' },
+  19: { kind: 'time', format: 'h:mm:ss' },
+  20: { kind: 'time', format: 'h:mm' },
+  21: { kind: 'time', format: 'h:mm:ss' },
+  22: { kind: 'date', format: 'm/d/yy h:mm' },
+  45: { kind: 'time', format: 'mm:ss' },
+  46: { kind: 'duration', format: '[h]:mm:ss' },
+  47: { kind: 'time', format: 'mmss.0' },
+};
+
+function customExcelStyle(format: string): ExcelStyle {
+  const visible = format.replace(/"[^"]*"|\\.|_.|\*./g, '');
+  const elapsed = /\[(h+|m+|s+)\]/i.test(visible);
+  const tokens = visible.replace(/\[[^\]]*\]/g, '');
+  const hasTime = /[hs]/i.test(tokens) || elapsed;
+  const hasDate = /[yd]/i.test(tokens) || (/m/i.test(tokens) && !hasTime);
+  if (elapsed) return { kind: 'duration', format: visible };
+  if (hasDate) return { kind: 'date', format: visible };
+  if (hasTime) return { kind: 'time', format: visible };
+  return undefined;
+}
+
+/** Which cell styles of a workbook display dates, times, or elapsed durations. */
+function dateStyles(xml: string): ExcelStyle[] {
+  const custom = new Map<number, ExcelStyle>();
+  const styles: ExcelStyle[] = [];
   let inCellStyles = false;
   for (const { name, kind, value } of xmlTokens(xml)) {
     if (name === 'numFmt') {
-      const code = (attribute(value, 'formatCode') ?? '').replace(/"[^"]*"|\[[^\]]*\]|\\./g, '');
-      custom.set(Number(attribute(value, 'numFmtId')), /[ymdh]/i.test(code));
+      custom.set(Number(attribute(value, 'numFmtId')), customExcelStyle(attribute(value, 'formatCode') ?? ''));
     } else if (name === 'cellXfs') {
       inCellStyles = kind === 'open';
     } else if (name === 'xf' && kind !== 'close' && inCellStyles) {
       const id = Number(attribute(value, 'numFmtId'));
-      styles.push(custom.get(id) ?? isBuiltInDate(id));
+      styles.push(custom.get(id) ?? BUILT_IN_FORMATS[id]);
     }
   }
   return styles;
@@ -451,6 +488,42 @@ function excelDate(serial: number, from1904: boolean): string {
   }
   const iso = date.toISOString();
   return iso.endsWith('T00:00:00.000Z') ? iso.slice(0, 10) : iso.slice(0, 16).replace('T', ' ');
+}
+
+function excelTime(serial: number, format: string, duration: boolean): string {
+  if (!Number.isFinite(serial)) return String(serial);
+  const fractionDigits = /\.(0+|#+|\?+)/.exec(format)?.[1].length ?? 0;
+  const scale = 10 ** fractionDigits;
+  const units = Math.round(Math.abs(serial) * 86_400 * scale);
+  if (!Number.isFinite(units) || units > Number.MAX_SAFE_INTEGER) return String(serial);
+  const totalSeconds = Math.floor(units / scale);
+  const remainder = units % scale;
+  const displayedSeconds = duration ? totalSeconds : totalSeconds % 86_400;
+  const hourToken = /\[h+\]|h+/i.exec(format)?.[0];
+  const minuteToken = /m+/i.exec(format)?.[0];
+  const secondToken = /s+/i.exec(format)?.[0];
+  const hasHours = Boolean(hourToken);
+  const hasMinutes = Boolean(minuteToken);
+  const hasSeconds = Boolean(secondToken);
+  const hours = Math.floor(displayedSeconds / 3600);
+  const minutes = duration && !hasHours
+    ? Math.floor(displayedSeconds / 60)
+    : Math.floor(displayedSeconds / 60) % 60;
+  const seconds = displayedSeconds % 60;
+  const pad = (value: number, token: string): string => {
+    const width = token.replace(/^\[|\]$/g, '').length;
+    return width > 1 ? String(value).padStart(width, '0') : String(value);
+  };
+  const values: string[] = [];
+  if (hasHours) values.push(pad(hours, hourToken as string));
+  if (hasMinutes) values.push(pad(minutes, minuteToken as string));
+  if (hasSeconds) {
+    let value = pad(seconds, secondToken as string);
+    if (fractionDigits > 0) value += `.${String(remainder).padStart(fractionDigits, '0').slice(0, fractionDigits)}`;
+    values.push(value);
+  }
+  const rendered = values.join(format.includes(':') ? ':' : '');
+  return `${serial < 0 ? '-' : ''}${rendered}`;
 }
 
 function sharedStrings(xml: string): string[] {
@@ -481,9 +554,9 @@ interface SheetRow {
   length: number;
 }
 
-function* sheetRows(xml: string, strings: string[], dates: boolean[], from1904: boolean): Generator<SheetRow> {
+function* sheetRows(xml: string, strings: string[], dates: ExcelStyle[], from1904: boolean): Generator<SheetRow> {
   let row: SheetRow = { cells: new Map(), length: 0 };
-  let cell = { column: 0, type: '', date: false };
+  let cell: { column: number; type: string; style: ExcelStyle } = { column: 0, type: '', style: undefined };
   let current = '';
   let inValue = false;
   for (const { name, kind, value } of xmlTokens(xml)) {
@@ -492,11 +565,11 @@ function* sheetRows(xml: string, strings: string[], dates: boolean[], from1904: 
     } else if (name === 'v' || name === 't') {
       inValue = kind === 'open';
     } else if (name === 'c' && kind === 'open') {
-      const reference = attribute(value, 'r');
+      const reference = relationshipAttribute(value, 'r');
       cell = {
         column: reference === undefined ? row.length : columnOf(reference),
-        type: attribute(value, 't') ?? '',
-        date: dates[Number(attribute(value, 's') ?? 0)] ?? false,
+        type: relationshipAttribute(value, 't') ?? '',
+        style: dates[Number(relationshipAttribute(value, 's') ?? 0)],
       };
       current = '';
     } else if (name === 'c' && kind === 'close') {
@@ -504,8 +577,10 @@ function* sheetRows(xml: string, strings: string[], dates: boolean[], from1904: 
         current = strings[Number(current)] ?? '';
       } else if (cell.type === 'b') {
         current = current === '1' ? 'yes' : 'no';
-      } else if ((cell.type === '' || cell.type === 'n') && cell.date && current !== '') {
-        current = excelDate(Number(current), from1904);
+      } else if ((cell.type === '' || cell.type === 'n') && cell.style && current !== '') {
+        current = cell.style.kind === 'date'
+          ? excelDate(Number(current), from1904)
+          : excelTime(Number(current), cell.style.format, cell.style.kind === 'duration');
       }
       row.cells.set(cell.column, current);
       row.length = Math.max(row.length, cell.column + 1);
@@ -525,7 +600,7 @@ function readWorkbook(xml: (name: string) => string, sheets: string[], maxOutput
   const strings = sharedStrings(xml('xl/sharedStrings.xml'));
   const dates = dateStyles(xml('xl/styles.xml'));
   const workbook = xml('xl/workbook.xml');
-  const from1904 = /<(?:\w+:)?workbookPr\b[^>]*\bdate1904="(?:1|true)"/.test(workbook);
+  const from1904 = /<(?:\w+:)?workbookPr\b[^>]*\bdate1904=(["'])(?:1|true)\1/.test(workbook);
   const targets = new Map<string, string>();
   for (const { name, value } of xmlTokens(xml('xl/_rels/workbook.xml.rels'))) {
     if (name === 'Relationship') {
@@ -541,8 +616,6 @@ function readWorkbook(xml: (name: string) => string, sheets: string[], maxOutput
   const output = new BoundedText(maxOutputBytes);
   let hasSheet = false;
   sheets.forEach((file, index) => {
-    let header: SheetRow | undefined;
-    let labelled = false;
     let started = false;
     let emitted = false;
     const start = (): void => {
@@ -561,11 +634,7 @@ function readWorkbook(xml: (name: string) => string, sheets: string[], maxOutput
         if (!cell) continue;
         if (!first) output.append('; ');
         first = false;
-        const label = labelled ? header?.cells.get(column) : undefined;
-        if (label) {
-          output.append(label.replace(/\s+/g, ' ').trim());
-          output.append(': ');
-        } else if (column > previousColumn + 1) {
+        if (column > previousColumn + 1) {
           output.append(`[column ${column + 1}] `);
         }
         output.append(cell);
@@ -582,23 +651,10 @@ function readWorkbook(xml: (name: string) => string, sheets: string[], maxOutput
         }
       }
       if (!filled) continue;
-      if (!header) {
-        header = row;
-        continue;
-      }
       if (!started) {
-        labelled = header.cells.size === header.length && [...header.cells.values()].every((raw) => {
-          const cell = raw.trim();
-          return cell !== '' && !/^[-$£€]?[\d.,/:\s-]+%?$/.test(cell);
-        });
         start();
-        if (!labelled) emit(header);
       }
       emit(row);
-    }
-    if (header && !started) {
-      start();
-      emit(header);
     }
   });
   return output.toString();
@@ -759,6 +815,21 @@ function readOffice(data: Uint8Array, maxOutputBytes: number): ConvertedText {
     throw error instanceof FileError ? error : new FileError('That file could not be read');
   }
   const xml = (name: string): string => (files[name] ? strFromU8(files[name]) : '');
+  const output = new BoundedText(maxOutputBytes);
+  let outputBytes = 0;
+  let hasOutput = false;
+  const append = (text: string): void => {
+    output.append(text);
+    outputBytes += Buffer.byteLength(text, 'utf8');
+  };
+  const appendParagraphs = (part: string): void => {
+    const reserveSeparator = hasOutput ? 1 : 0;
+    const text = paragraphs(part, maxOutputBytes - outputBytes - reserveSeparator);
+    if (!text) return;
+    if (hasOutput) append('\n');
+    append(text);
+    hasOutput = true;
+  };
   const parts = (prefix: string): string[] =>
     Object.keys(files).filter((name) => name.startsWith(prefix)).sort(byNumber);
   if (files['word/document.xml']) {
@@ -782,14 +853,15 @@ function readOffice(data: Uint8Array, maxOutputBytes: number): ConvertedText {
         throw error instanceof FileError ? error : new FileError('That file could not be read');
       }
     }
-    const related = relatedParts.map((part) => paragraphs(xml(part)));
-    const text = [
-      paragraphs(document),
-      ...related,
-      paragraphs(xml('word/footnotes.xml')),
-      paragraphs(xml('word/endnotes.xml')),
-    ];
-    return { text: text.filter(Boolean).join('\n'), source: 'docx' };
+    for (const part of [
+      document,
+      ...relatedParts.map(xml),
+      xml('word/footnotes.xml'),
+      xml('word/endnotes.xml'),
+    ]) {
+      appendParagraphs(part);
+    }
+    return { text: output.toString(), source: 'docx' };
   }
   const fallbackSlides = parts('ppt/slides/');
   const hasPresentation = files['ppt/presentation.xml'] !== undefined;
@@ -814,9 +886,15 @@ function readOffice(data: Uint8Array, maxOutputBytes: number): ConvertedText {
     slides = relatedSlides;
   }
   if (slides.length > 0) {
-    const text = slides.map((name, index) => `Slide ${index + 1}\n${paragraphs(xml(name))}`);
-    const notes = parts('ppt/notesSlides/').map((name) => paragraphs(xml(name)));
-    return { text: [...text, ...notes].filter(Boolean).join('\n'), source: 'pptx' };
+    slides.forEach((name, index) => {
+      if (hasOutput) append('\n');
+      append(`Slide ${index + 1}\n`);
+      hasOutput = true;
+      const body = paragraphs(xml(name), maxOutputBytes - outputBytes);
+      if (body) append(body);
+    });
+    for (const name of parts('ppt/notesSlides/')) appendParagraphs(xml(name));
+    return { text: output.toString(), source: 'pptx' };
   }
   const sheets = parts('xl/worksheets/');
   if (sheets.length > 0) {
@@ -833,9 +911,9 @@ export async function extractText(
   const kind = fileKind(data);
   let converted: ConvertedText;
   if (kind === 'pdf') {
-    converted = await readPdf(data);
+    converted = await readPdf(data, maxOutputBytes);
   } else if (kind === 'image') {
-    converted = await readImage(data);
+    converted = await readImage(data, maxOutputBytes);
   } else if (kind === 'zip') {
     converted = readOffice(data, maxOutputBytes);
   } else {
