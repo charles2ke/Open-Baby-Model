@@ -874,7 +874,12 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
         return;
       }
       const user = req.user as UserRow;
-      const backup = await openBackup(req.file.buffer, parsed.data.passphrase, config.maxBackupBytes);
+      const backup = await openBackup(
+        req.file.buffer,
+        parsed.data.passphrase,
+        config.maxBackupBytes,
+        config.maxUploadBytes,
+      );
       if (!hasCurrentAccountSession(req.sessionToken as string, user.id)) {
         res.status(401).json({ error: 'Authentication required' });
         return;

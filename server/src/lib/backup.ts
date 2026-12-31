@@ -145,7 +145,12 @@ export async function sealBackup(content: BackupContent, passphrase: string, max
 }
 
 /** Opens a sealed backup and checks everything in it, or throws a {@link BackupError}. */
-export async function openBackup(file: Buffer, passphrase: string, maxBytes: number): Promise<BackupContent> {
+export async function openBackup(
+  file: Buffer,
+  passphrase: string,
+  maxBytes: number,
+  maxDocumentBytes: number,
+): Promise<BackupContent> {
   const start = HEADER.length + SALT_BYTES + IV_BYTES + TAG_BYTES;
   if (file.length < start || !file.subarray(0, HEADER.length).equals(HEADER)) {
     throw new BackupError('That file is not a baby-model backup');
@@ -170,6 +175,9 @@ export async function openBackup(file: Buffer, passphrase: string, maxBytes: num
   const parsed = contentSchema.safeParse(content);
   if (!parsed.success) {
     throw new BackupError('That backup holds something this version cannot restore');
+  }
+  if (parsed.data.documents.some(({ content }) => Buffer.byteLength(content, 'utf8') > maxDocumentBytes)) {
+    throw new BackupError('That backup contains a document too large for this server');
   }
   return parsed.data;
 }

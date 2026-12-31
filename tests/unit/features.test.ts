@@ -361,6 +361,30 @@ describe('files, search, notes and backups', () => {
       expect((await authed(app, 'get', '/api/documents', eve)).body.documents).toEqual([]);
     });
 
+    it('refuses to restore a document larger than the upload limit', async () => {
+      const createdAt = new Date().toISOString();
+      const file = await sealBackup(
+        {
+          version: 1,
+          createdAt,
+          documents: [{
+            id: 1,
+            title: 'Large document',
+            category: 'finance',
+            content: 'x'.repeat(testConfig().maxUploadBytes + 1),
+            createdAt,
+          }],
+          models: [],
+          notes: [],
+        },
+        PASSPHRASE,
+        testConfig().maxBackupBytes,
+      );
+
+      await restore(app, eve, file).expect(422);
+      expect((await authed(app, 'get', '/api/documents', eve)).body.documents).toEqual([]);
+    });
+
     it.each(['session', 'account'] as const)(
       'does not send a backup when its %s is no longer valid after sealing',
       async (invalidated) => {
@@ -410,7 +434,12 @@ describe('files, search, notes and backups', () => {
       };
       const content: BackupContent = { version: 1, createdAt, documents: [document], models: [], notes: [] };
       const reopen = async (changes: object) =>
-        openBackup(await sealBackup({ ...content, ...changes } as BackupContent, PASSPHRASE, 1e6), PASSPHRASE, 1e6);
+        openBackup(
+          await sealBackup({ ...content, ...changes } as BackupContent, PASSPHRASE, 1e6),
+          PASSPHRASE,
+          1e6,
+          1e6,
+        );
       expect(await reopen({})).toEqual(content);
       for (const changes of [
         { version: 2 },
