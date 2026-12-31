@@ -42,7 +42,7 @@ async function addDocument(
   await page.getByLabel('Paste text').fill(content);
   await page.getByRole('button', { name: 'Save securely' }).click();
   await expect(page.getByRole('heading', { name: 'Your documents' })).toBeVisible();
-  await expect(page.getByText(title)).toBeVisible();
+  await expect(page.locator('#document-list').getByText(title)).toBeVisible();
 }
 
 /**
@@ -158,7 +158,7 @@ test('a user can sign out, sign back in, delete a document and erase the account
   await expect(page.getByRole('heading', { name: 'Ask your documents' })).toBeVisible();
 
   await openTab(page, 'Documents');
-  await expect(page.getByText('Notes')).toBeVisible();
+  await expect(page.locator('#document-list').getByText('Notes')).toBeVisible();
   await expect(page.locator('#document-count')).toHaveText('1 document stored');
   // Deleting a document is irreversible, so it asks first.
   page.once('dialog', (dialog) => dialog.accept());
@@ -913,14 +913,14 @@ test.describe('with Amazon Ergo configured', () => {
       await page.goto('/');
       await expect(page.locator('#privacy-note')).toHaveText(
         'Documents are encrypted at rest with a key unique to your account. To write answers, this server ' +
-          'sends your question and the passages of your documents that best match it, with their titles and ' +
-          `categories, to Amazon Ergo at ${where}. ${processing ? `${processing} ` : ''}` +
+          'sends your question, any earlier questions it follows up on and the passages of your documents ' +
+          `that best match it, with their titles and categories, to Amazon Ergo at ${where}. ${processing ? `${processing} ` : ''}` +
           'Nothing else from your vault leaves this server.',
       );
       await signUp(page, uniqueEmail('ergo-where'));
       await expect(page.locator('#ask-ergo')).toHaveText(
         `Answers are written by Amazon Ergo (${ergo.model}) at ${where} from the passages that best match ` +
-          `your question, which are sent there with it.${processing ? ` ${processing}` : ''}`,
+          `your question, which are sent there with it and any earlier questions it follows up on.${processing ? ` ${processing}` : ''}`,
       );
     });
   }
@@ -987,7 +987,7 @@ test.describe('with Amazon Ergo configured', () => {
     await signUp(page, uniqueEmail('ergo'));
     await expect(page.locator('#ask-ergo')).toHaveText(
       `Answers are written by Amazon Ergo (global.amazon.ergo-1.0) at ${host} from the passages ` +
-        'that best match your question, which are sent there with it. Through the cross-Region inference ' +
+        'that best match your question, which are sent there with it and any earlier questions it follows up on. Through the cross-Region inference ' +
         'profile it uses, AWS may process them in any supported commercial AWS Region worldwide, not only ' +
         'the Region its host names.',
     );

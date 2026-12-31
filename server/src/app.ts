@@ -8,16 +8,45 @@ import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import { z } from 'zod';
 
+import { registerSecurityRoutes, relyingParty } from './security-routes.js';
+import { BackupError, MIN_PASSPHRASE, openBackup, sealBackup } from './lib/backup.js';
 import { loadConfig, type AppConfig } from './lib/config.js';
+import { MAX_HISTORY, resolveFollowUp } from './lib/conversation.js';
 import { openDatabase, type Db } from './lib/db.js';
-import { CATEGORIES, Store, type UserRow, type Category } from './lib/store.js';
+import { createExtractor, type Extract } from './lib/extraction.js';
+import { convertTextFile, FileError, FileTooLargeError, fileKind, type Source } from './lib/formats.js';
+import {
+  CATEGORIES,
+  NoteLimitError,
+  Store,
+  VaultNotEmptyError,
+  type Category,
+  type NoteEntry,
+  type UserRow,
+} from './lib/store.js';
 import { IntegrationError, getIntegration, listIntegrations, runIntegration } from './lib/integrations.js';
 import { askErgo, crossRegionOf, type Fetch } from './lib/ergo.js';
-import { answerQuestion, NO_ANSWER, NO_MODEL_ANSWER, type Answer, type IndexedChunk } from './lib/model.js';
+import {
+  NO_ANSWER,
+  NO_MODEL_ANSWER,
+  NO_SCOPED_ANSWER,
+  NO_SCOPED_MODEL_ANSWER,
+  quoteAnswer,
+  scopeChunks,
+  type Answer,
+  type IndexedChunk,
+  type Scope,
+} from './lib/model.js';
+import { findReminders } from './lib/reminders.js';
+import { searchChunks } from './lib/search.js';
 import { listSkills } from './lib/skills.js';
 import { DEFAULT_ORDER, LanguageModelError, MAX_ORDER, MIN_ORDER } from './lib/slm.js';
 import { isPlainText } from './lib/text.js';
 import { safeEqual } from './lib/crypto.js';
+import { Security } from './lib/security.js';
+
+const UNSUPPORTED_FILE =
+  'That kind of file cannot be read. Import a PDF, a .docx, .pptx or .xlsx file, a PNG, JPEG or WebP scan, or UTF-8 text.';
 
 export const SESSION_COOKIE = 'bm_session';
 
@@ -53,6 +82,8 @@ const webRoot = findWebRoot(path.dirname(fileURLToPath(import.meta.url)));
 const credentialsSchema = z.object({
   email: z.string().email().max(320),
   password: z.string().min(12).max(200),
+  /** From an authenticator app, or a recovery code, for accounts with a second step. */
+  code: z.string().max(100).optional(),
 });
 
 const passwordChangeSchema = z.object({
@@ -66,10 +97,32 @@ const documentSchema = z.object({
   content: z.string().min(1),
 });
 
-const questionSchema = z.object({
-  question: z.string().trim().min(3).max(500),
+/** Limits a question to these documents and the documents in these categories. */
+const scopeShape = {
+  documentIds: z.array(z.number().int().positive()).min(1).max(1000).optional(),
+  categories: z.array(z.enum(CATEGORIES)).min(1).max(CATEGORIES.length).optional(),
+};
+
+const questionText = z.string().trim().min(3).max(500);
+
+const askShape = {
   modelId: z.number().int().positive().optional(),
+  /** The questions asked before this one, oldest first, for a question such as “And when was that?”. */
+  history: z.array(questionText).max(MAX_HISTORY).default([]),
+  ...scopeShape,
+};
+
+const questionSchema = z.object({ question: questionText, ...askShape });
+
+const noteSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  questions: z.array(questionText).min(1).max(10),
+  ...askShape,
 });
+
+const searchSchema = z.object({ query: z.string().trim().min(2).max(200), ...scopeShape });
+
+const passphraseSchema = z.object({ passphrase: z.string().min(MIN_PASSPHRASE).max(200) });
 
 const modelSchema = z.object({
   name: z.string().trim().min(1).max(80),
@@ -89,7 +142,7 @@ const importSchema = z.object({
   category: z.enum(CATEGORIES).optional(),
 });
 
-interface AuthenticatedRequest extends Request {
+export interface AuthenticatedRequest extends Request {
   user?: UserRow;
   sessionToken?: string;
   csrfToken?: string;
@@ -118,6 +171,8 @@ export interface AppDeps {
   db?: Db;
   /** Sends requests to Amazon Ergo; tests replace it. */
   fetch?: Fetch;
+  /** Reads PDF and Office files and images; a worker thread does by default. */
+  extract?: Extract;
 }
 
 export function createApp(deps: AppDeps = {}): express.Express & { locals: { store: Store; db: Db } } {
@@ -125,6 +180,8 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
   const db = deps.db ?? openDatabase(config.databaseFile);
   const store = new Store(db, config.masterKey);
   const fetchImpl = deps.fetch ?? fetch;
+  const extract = deps.extract ?? createExtractor(config.extractTimeoutMs, undefined, config.maxUploadBytes);
+  const security = new Security(db, store);
 
   const app = express();
   app.disable('x-powered-by');
@@ -177,6 +234,28 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: config.maxUploadBytes, files: 1 },
+  });
+
+  const documentUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: Math.max(config.maxFileBytes, config.maxUploadBytes), files: 1 },
+  });
+
+  const backupUpload = multer({
+    storage: multer.memoryStorage(),
+    // Text that does not compress takes a little more room in the backup than outside it.
+    limits: { fileSize: Math.ceil(config.maxBackupBytes * 1.01) + 1024, files: 1 },
+  });
+
+  // Reading files and sealing backups take far more memory and time than
+  // other requests, so they are limited separately.
+  const fileLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: Number(process.env.FILE_RATE_LIMIT ?? 30),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many files, please try again shortly.' },
+    skip: (req) => req.path === '/api/documents' && !req.is('multipart/form-data'),
   });
 
   const askLimiter = rateLimit({
@@ -244,6 +323,11 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
     next();
   }
 
+  function hasCurrentAccountSession(token: string, userId: number): boolean {
+    const session = store.getSession(token);
+    return session?.userId === userId && store.getUserById(userId) !== undefined;
+  }
+
   // Also checks the database, so that a load balancer or orchestrator stops
   // routing to an instance that can no longer read or write it.
   app.get('/api/health', (_req, res) => {
@@ -272,6 +356,11 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
       ...(location ? { location } : {}),
       ...(crossRegion ? { crossRegion } : {}),
     });
+  });
+
+  // Public, so that the sign-in page knows whether to offer passkeys.
+  app.get('/api/features', (req, res) => {
+    res.json({ files: true, secondFactor: true, passkeys: relyingParty(req, config) !== undefined, backup: true });
   });
 
   app.post('/api/auth/register', authLimiter, (req, res) => {
@@ -307,6 +396,22 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
       res.status(401).json({ error: 'Invalid credentials' });
       return;
     }
+    const secondFactor = security.secondFactor(user.id);
+    if (secondFactor) {
+      if (!parsed.data.code) {
+        res.status(401).json({ error: 'This account needs a second step to sign in', secondFactor });
+        return;
+      }
+      const check = security.checkCode(user, parsed.data.code);
+      if (check === 'locked') {
+        res.status(429).json({ error: 'Too many wrong codes. Try again in 15 minutes.' });
+        return;
+      }
+      if (check === 'wrong') {
+        res.status(401).json({ error: 'That code is not right, or has been used already', secondFactor });
+        return;
+      }
+    }
     const session = store.createSession(user.id, config.sessionTtlMs);
     store.audit(user.id, 'auth.login');
     setSessionCookie(res, session.token, config.sessionTtlMs);
@@ -325,25 +430,65 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
     res.json({ email: user.email, csrfToken: req.csrfToken });
   });
 
+  registerSecurityRoutes(app, {
+    config,
+    store,
+    security,
+    requireAuth,
+    authLimiter,
+    startSession(res, user) {
+      const session = store.createSession(user.id, config.sessionTtlMs);
+      setSessionCookie(res, session.token, config.sessionTtlMs);
+      return { email: user.email, csrfToken: session.csrfToken };
+    },
+  });
+
   app.get('/api/documents', requireAuth, (req: AuthenticatedRequest, res) => {
     res.json({ documents: store.listDocuments((req.user as UserRow).id) });
   });
 
   app.post(
     '/api/documents',
+    fileLimiter,
     requireAuth,
-    upload.single('file'),
-    (req: AuthenticatedRequest, res) => {
+    documentUpload.single('file'),
+    async (req: AuthenticatedRequest, res) => {
+      const user = req.user as UserRow;
       const body = req.body as Record<string, unknown>;
       let content = typeof body.content === 'string' ? body.content : '';
       let title = typeof body.title === 'string' ? body.title : '';
+      let source: Source | undefined;
       if (req.file) {
-        if (!isPlainText(req.file.buffer)) {
-          res.status(415).json({ error: 'Only UTF-8 text documents are supported' });
+        const { buffer, originalname } = req.file;
+        if (fileKind(buffer)) {
+          if (buffer.length > config.maxFileBytes) {
+            res.status(413).json({ error: 'Upload too large' });
+            return;
+          }
+          // Checked before the file is read, which can take a minute for a scan.
+          if (!documentSchema.shape.category.safeParse(body.category).success) {
+            res.status(400).json({ error: 'A title, a supported category and content are required' });
+            return;
+          }
+          ({ text: content, source } = await extract(buffer));
+          if (!hasCurrentAccountSession(req.sessionToken as string, user.id)) {
+            res.status(401).json({ error: 'Authentication required' });
+            return;
+          }
+        } else if (!isPlainText(buffer)) {
+          res.status(415).json({ error: UNSUPPORTED_FILE });
+          return;
+        } else if (buffer.length > config.maxUploadBytes) {
+          res.status(413).json({ error: 'Upload too large' });
+          return;
+        } else {
+          ({ text: content, source } = convertTextFile(originalname, buffer.toString('utf8'), config.maxUploadBytes));
+        }
+        if (Buffer.byteLength(content, 'utf8') > config.maxUploadBytes) {
+          res.status(413).json({ error: 'That file holds too much text. Split it into smaller files.' });
           return;
         }
-        content = req.file.buffer.toString('utf8');
-        title = title || path.basename(req.file.originalname).slice(0, 200);
+        title = title || path.basename(originalname).slice(0, 200);
       }
       const parsed = documentSchema.safeParse({ title, category: body.category, content });
       if (!parsed.success) {
@@ -351,12 +496,14 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
         return;
       }
       const document = store.addDocument(
-        req.user as UserRow,
+        user,
         parsed.data.title,
         parsed.data.category,
         parsed.data.content,
+        source,
       );
-      res.status(201).json({ document });
+      const duplicates = store.duplicatesOf(user, document.id, parsed.data.content);
+      res.status(201).json({ document, ...(duplicates.length > 0 ? { duplicates } : {}) });
     },
   );
 
@@ -409,14 +556,20 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
         res.status(422).json({ error: (error as IntegrationError).message });
         return;
       }
+      const user = req.user as UserRow;
       const document = store.addDocument(
-        req.user as UserRow,
+        user,
         (parsed.data.title ?? imported.title).slice(0, 200),
         (parsed.data.category ?? integration.defaultCategory) as Category,
         imported.content,
       );
-      store.audit((req.user as UserRow).id, 'integration.import', `integration=${integration.id}`);
-      res.status(201).json({ document, integration: integration.id });
+      store.audit(user.id, 'integration.import', `integration=${integration.id}`);
+      const duplicates = store.duplicatesOf(user, document.id, imported.content);
+      res.status(201).json({
+        document,
+        integration: integration.id,
+        ...(duplicates.length > 0 ? { duplicates } : {}),
+      });
     },
   );
 
@@ -439,33 +592,92 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
       res.status(404).json({ error: 'Document not found' });
       return;
     }
-    res.json({ ok: true, clearedModels: deleted.clearedModels });
+    res.json({ ok: true, ...deleted });
   });
 
+  /** What a question may be answered from, and how it is refused when that does not hold the answer. */
+  interface Sources {
+    chunks: IndexedChunk[];
+    refusal: string;
+    model?: { id: number; name: string };
+  }
+
   /**
-   * Answers a question from these chunks. Amazon Ergo writes the answer when
+   * Gathers what a question may be answered from: every document, those a
+   * model learned from, or only those selected. Everything else is left out
+   * here, before anything is ranked, quoted or sent to Ergo. Answers the
+   * request itself and returns `undefined` when it names something the user
+   * does not have.
+   */
+  function sourcesFor(
+    res: Response,
+    user: UserRow,
+    { modelId, ...scope }: Scope & { modelId?: number },
+  ): Sources | undefined {
+    const scoped = scope.documentIds !== undefined || scope.categories !== undefined;
+    if (scope.documentIds) {
+      const own = new Set(store.listDocuments(user.id).map((document) => document.id));
+      if (!scope.documentIds.every((id) => own.has(id))) {
+        res.status(404).json({ error: 'Document not found' });
+        return undefined;
+      }
+    }
+    if (modelId === undefined) {
+      const chunks = store.chunksForUser(user);
+      return scoped
+        ? { chunks: scopeChunks(chunks, scope), refusal: NO_SCOPED_ANSWER }
+        : { chunks, refusal: NO_ANSWER };
+    }
+    // A model answers only from the documents it learned from, quoted and
+    // cited exactly as an answer from every document would be.
+    const model = store.getModel(user.id, modelId);
+    if (!model) {
+      res.status(404).json({ error: 'Model not found' });
+      return undefined;
+    }
+    if (model.status === 'untrained') {
+      res.status(409).json({ error: 'Train this model before asking it.' });
+      return undefined;
+    }
+    const chunks = store.chunksForModel(user, modelId);
+    return {
+      ...(scoped
+        ? { chunks: scopeChunks(chunks, scope), refusal: NO_SCOPED_MODEL_ANSWER }
+        : { chunks, refusal: NO_MODEL_ANSWER }),
+      model: { id: model.id, name: model.name },
+    };
+  }
+
+  /**
+   * Answers a question from its sources. Amazon Ergo writes the answer when
    * it is configured; otherwise, or whenever Ergo gives no usable answer, the
    * answer is quoted from the documents. Also returns what to add to the
    * audit log, which records whether Ergo was asked but never what was sent.
    */
   async function answerFrom(
     question: string,
-    chunks: IndexedChunk[],
-    refusal: string,
+    history: string[],
+    sources: Sources,
   ): Promise<{ answer: Answer; audit?: string }> {
-    const quote = (): Answer => answerQuestion(question, chunks, undefined, refusal);
     if (!config.ergo) {
-      return { answer: quote() };
+      return { answer: quoteAnswer(question, history, sources.chunks, sources.refusal) };
     }
-    const result = await askErgo(question, chunks, config.ergo, refusal, fetchImpl);
+    const followUp = resolveFollowUp(question, history);
+    const result = await askErgo(question, sources.chunks, config.ergo, sources.refusal, fetchImpl, followUp);
     if (result.status === 'unmatched') {
-      return { answer: quote() };
+      return { answer: quoteAnswer(question, history, sources.chunks, sources.refusal) };
     }
     if (result.status === 'failed') {
       process.stderr.write(`Amazon Ergo gave no usable answer (${result.reason}); quoting the documents instead.\n`);
-      return { answer: { ...quote(), ergo: { model: config.ergo.model, fallback: true } }, audit: 'ergo=failed' };
+      return {
+        answer: { ...quoteAnswer(question, history, sources.chunks, sources.refusal), ergo: { model: config.ergo.model, fallback: true } },
+        audit: 'ergo=failed',
+      };
     }
-    return { answer: result.answer, audit: `ergo=${result.status}` };
+    return {
+      answer: followUp ? { ...result.answer, followUpTo: followUp.context } : result.answer,
+      audit: `ergo=${result.status}`,
+    };
   }
 
   app.post('/api/ask', askLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -475,39 +687,81 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
       return;
     }
     const user = req.user as UserRow;
-    const { question, modelId } = parsed.data;
-    if (modelId === undefined) {
-      const { answer, audit } = await answerFrom(question, store.chunksForUser(user), NO_ANSWER);
-      if (!store.getUserById(user.id)) {
-        res.status(401).json({ error: 'Authentication required' });
-        return;
-      }
-      store.audit(user.id, 'model.ask', audit);
-      res.json(answer);
+    const { question, history, ...scope } = parsed.data;
+    const sources = sourcesFor(res, user, scope);
+    if (!sources) {
       return;
     }
-    // A model answers only from the documents it learned from, quoted and
-    // cited exactly as an answer from every document would be.
-    const model = store.getModel(user.id, modelId);
-    if (!model) {
-      res.status(404).json({ error: 'Model not found' });
-      return;
-    }
-    if (model.status === 'untrained') {
-      res.status(409).json({ error: 'Train this model before asking it.' });
-      return;
-    }
-    const { answer, audit } = await answerFrom(
-      question,
-      store.chunksForModel(user, modelId),
-      NO_MODEL_ANSWER,
-    );
-    if (!store.getUserById(user.id)) {
+    const { answer, audit } = await answerFrom(question, history, sources);
+    if (!hasCurrentAccountSession(req.sessionToken as string, user.id)) {
       res.status(401).json({ error: 'Authentication required' });
       return;
     }
-    store.audit(user.id, 'model.ask', [`model=${modelId}`, audit].filter(Boolean).join(' '));
-    res.json({ ...answer, model: { id: model.id, name: model.name } });
+    const { model } = sources;
+    store.audit(user.id, 'model.ask', [model && `model=${model.id}`, audit].filter(Boolean).join(' '));
+    res.json({ ...answer, ...(model ? { model } : {}) });
+  });
+
+  /** Finds the passages that hold every word of a search. A POST, so that the words stay out of URLs and logs. */
+  app.post('/api/search', askLimiter, requireAuth, (req: AuthenticatedRequest, res) => {
+    const parsed = searchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'At least 2 characters to search for are required' });
+      return;
+    }
+    const user = req.user as UserRow;
+    const { query, ...scope } = parsed.data;
+    const sources = sourcesFor(res, user, scope);
+    if (!sources) {
+      return;
+    }
+    store.audit(user.id, 'document.search');
+    res.json(searchChunks(query, sources.chunks));
+  });
+
+  app.get('/api/reminders', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ reminders: findReminders(store.chunksForUser(req.user as UserRow)) });
+  });
+
+  app.get('/api/notes', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ notes: store.listNotes(req.user as UserRow) });
+  });
+
+  /**
+   * Saves the answers to one or more questions. They are quoted from the
+   * documents again here rather than taken from the request, so that a note
+   * never says something the documents do not, and never written by Ergo.
+   */
+  app.post('/api/notes', askLimiter, requireAuth, (req: AuthenticatedRequest, res) => {
+    const parsed = noteSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'A title and 1 to 10 questions of at least 3 characters are required' });
+      return;
+    }
+    const user = req.user as UserRow;
+    const { title, questions, history, ...scope } = parsed.data;
+    const sources = sourcesFor(res, user, scope);
+    if (!sources) {
+      return;
+    }
+    const entries: NoteEntry[] = questions.map((question) => ({
+      question,
+      ...quoteAnswer(question, history, sources.chunks, sources.refusal),
+    }));
+    if (!entries.some((entry) => entry.grounded)) {
+      res.status(422).json({ error: 'Your documents do not answer any of that, so there is nothing to save.' });
+      return;
+    }
+    res.status(201).json({ note: store.addNote(user, title, entries) });
+  });
+
+  app.delete('/api/notes/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || !store.deleteNote((req.user as UserRow).id, id)) {
+      res.status(404).json({ error: 'Note not found' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   app.get('/api/models', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -588,6 +842,52 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
     res.json(store.exportAccount(req.user as UserRow));
   });
 
+  const PASSPHRASE_REQUIRED = `A passphrase of at least ${MIN_PASSPHRASE} characters is required`;
+
+  /** Sends everything the user keeps, sealed with a passphrase that is not stored anywhere. */
+  app.post('/api/account/backup', fileLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+    const parsed = passphraseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: PASSPHRASE_REQUIRED });
+      return;
+    }
+    const user = req.user as UserRow;
+    const backup = await sealBackup(store.backupContent(user), parsed.data.passphrase, config.maxBackupBytes);
+    if (!hasCurrentAccountSession(req.sessionToken as string, user.id)) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    store.audit(user.id, 'account.backup');
+    res.attachment(`baby-model-${new Date().toISOString().slice(0, 10)}.bmbackup`);
+    res.type('application/octet-stream').send(backup);
+  });
+
+  app.post(
+    '/api/account/restore',
+    fileLimiter,
+    requireAuth,
+    backupUpload.single('file'),
+    async (req: AuthenticatedRequest, res) => {
+      const parsed = passphraseSchema.safeParse(req.body);
+      if (!parsed.success || !req.file) {
+        res.status(400).json({ error: req.file ? PASSPHRASE_REQUIRED : 'A backup file is required' });
+        return;
+      }
+      const user = req.user as UserRow;
+      const backup = await openBackup(
+        req.file.buffer,
+        parsed.data.passphrase,
+        config.maxBackupBytes,
+        config.maxUploadBytes,
+      );
+      if (!hasCurrentAccountSession(req.sessionToken as string, user.id)) {
+        res.status(401).json({ error: 'Authentication required' });
+        return;
+      }
+      res.status(201).json({ restored: store.restoreContent(user, backup) });
+    },
+  );
+
   /**
    * Changes the password once the current one is confirmed, so that a session
    * left open on a shared device cannot lock its owner out. Every session is
@@ -643,7 +943,20 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   app.use((error: Error, _req: Request, res: Response, _next: NextFunction) => {
-    if (error instanceof LanguageModelError) {
+    if (error instanceof VaultNotEmptyError) {
+      res.status(409).json({ error: error.message });
+      return;
+    }
+    if (error instanceof FileTooLargeError) {
+      res.status(413).json({ error: error.message });
+      return;
+    }
+    if (
+      error instanceof LanguageModelError ||
+      error instanceof FileError ||
+      error instanceof BackupError ||
+      error instanceof NoteLimitError
+    ) {
       res.status(422).json({ error: error.message });
       return;
     }

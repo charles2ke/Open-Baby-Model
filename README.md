@@ -21,7 +21,8 @@ Out of the box nothing is sent to any third-party model provider: retrieval,
 ranking, answer extraction and training all run locally inside the application
 process. If you choose to, [Amazon Ergo](#amazon-ergo-optional) can write the
 answers instead; it is then sent each question with the few passages of your
-documents that best match it, and must cite them.
+documents that best match it, and must cite them. A follow-up question is sent
+with the earlier questions it refers to.
 
 ## Contents
 
@@ -36,6 +37,9 @@ documents that best match it, and must cite them.
 - [Small language models](#small-language-models)
 - [Amazon Ergo (optional)](#amazon-ergo-optional)
 - [Real-world integrations](#real-world-integrations)
+- [Files it can read](#files-it-can-read)
+- [Two-step sign-in](#two-step-sign-in)
+- [Backup and restore](#backup-and-restore)
 - [Configuration](#configuration)
 - [Deploying to production](#deploying-to-production)
 - [Testing](#testing)
@@ -46,7 +50,7 @@ documents that best match it, and must cite them.
 
 ## Quick start
 
-Requirements: Node.js 20 or newer (CI runs on Node 22) and npm.
+Requirements: Node.js 22.13 or newer (CI runs on Node 22) and npm.
 
 ```bash
 git clone https://github.com/charles2ke/baby-model.git
@@ -93,8 +97,9 @@ Everything is stored on the machine you run it on: a single SQLite file in
 
 ## How it works
 
-1. **Add** — a document (pasted text, an uploaded UTF-8 file or a provider
-   export converted locally by an [integration](#real-world-integrations)) is
+1. **Add** — a document (pasted text, an uploaded [file](#files-it-can-read)
+   whose text is read locally, or a provider export converted by an
+   [integration](#real-world-integrations)) is
    split into sentences and lines, then grouped into chunks of up to 600
    characters. Consecutive chunks share a sentence where it fits, so a fact on
    a chunk boundary is not lost.
@@ -106,7 +111,8 @@ Everything is stored on the machine you run it on: a single SQLite file in
    chunks with TF-IDF cosine similarity.
 4. **Answer** — from each of the best chunks, up to three sentences carrying
    the most distinctive question terms are quoted verbatim, each only once,
-   with citations back to the document and section. A citation opens the
+   with citations back to the document, its section and, for a PDF, its page. A
+   citation opens the
    document with the quoted passage highlighted. A [skill](#skills) may reshape
    the quotes into a summary, timeline or list of figures. If nothing relevant
    is found, the model refuses instead of guessing. With
@@ -124,8 +130,34 @@ can read a chunk that belongs to another account.
 
 ## Features
 
-- **Private document vault** — upload or paste UTF-8 text documents, tagged as
+- **Private document vault** — upload or paste documents, tagged as
   `health`, `finance`, `professional`, `education` or `other`.
+- **PDF, Office and scanned files** — text is read out of PDFs, Word,
+  PowerPoint and Excel files, tables, Markdown, transcripts and pictures on the
+  server itself, with OCR for scans. See [Files it can read](#files-it-can-read).
+- **Choose what to answer from** — tick documents, categories or both on the Ask
+  page and nothing else is used; what they do not say is refused.
+- **Follow-up questions** — “And when does it end?” is read together with your
+  earlier questions, never with earlier answers. Each answer is still quoted and
+  cited, or refused, on its own.
+- **Notes and briefings** — keep an answer, or have up to 10 questions answered
+  into one briefing, FAQ or timeline. Notes are always quoted with their
+  citations, never written by Ergo, and deleting a document deletes the notes
+  that quote it.
+- **Search inside documents** — finds the passages holding all of your words, in
+  any of their forms, and highlights them. Repeated text at separate locations
+  stays distinct; only repeated sentences from overlapping chunks are deduplicated.
+- **Dates to act on** — lists the expiry, renewal and due dates your documents
+  state, each with its sentence. Exact dates stay exact; month-only deadlines
+  remain month-level. Nothing is sent to remind you.
+- **Repeats pointed out** — adding a document that repeats another one, or most
+  of it, says so. Both are kept; versions of a document are not tracked. To
+  bound the work, the check examines at most 100 recent documents and 5,242,880
+  UTF-16 code units of their text; an added document over that size is not checked.
+- **[Two-step sign-in](#two-step-sign-in)** — authenticator app codes, passkeys
+  and recovery codes.
+- **[Encrypted backup](#backup-and-restore)** — download the vault sealed with a
+  passphrase and restore it on any server.
 - **Real-world imports** — bring in the files the systems that hold your data
   actually produce: HL7 FHIR health exports from a patient portal or Apple
   Health, CSV statements from a bank or card issuer, `.eml` messages from a mail
@@ -280,17 +312,20 @@ can read a chunk that belongs to another account.
 | Password storage | `scrypt` (N=16384, r=8, p=1) with a per-password random salt |
 | Password changes | Require the current password, under the same rate limit as sign-in; a change signs out every session, the current one included, and starts a fresh session with a new CSRF token |
 | Session handling | 256-bit random tokens, only their SHA-256 hash is stored, `HttpOnly` + `SameSite=Strict` (+ `Secure` in production) cookies, server-side expiry and revocation; every other session can be signed out from the Account page |
+| Second step | Optional authenticator app codes (RFC 6238, each usable once), passkeys with user verification, and ten one-time recovery codes. App secrets are encrypted with the user's data key; recovery codes are stored only as SHA-256 hashes. Changes need the password, and adding one signs out every other session; 10 wrong codes in a row lock codes for 15 minutes |
+| File reading | PDF, Office and image files are read in a separate worker thread with memory and time limits, at most two at once, with caps on pages and unpacked size. Only the text is kept, encrypted like any document; the file itself is not |
+| Backups | Sealed with AES-256-GCM under a key derived with `scrypt` from a passphrase that is not stored |
 | CSRF | Per-session CSRF token required on every state-changing request |
-| Encryption at rest | Documents, chunks and trained models are encrypted with AES-256-GCM using a per-user data key, which is itself wrapped with the server `MASTER_KEY`. A model's name, categories and training report, which holds only counts, are stored unencrypted, like document titles |
+| Encryption at rest | Documents, chunks, notes and trained models are encrypted with AES-256-GCM using a per-user data key, which is itself wrapped with the server `MASTER_KEY`. A model's name, categories and training report, which holds only counts, are stored unencrypted, like document titles |
 | Database | SQLite file created with `0600` permissions inside a `0700` data directory |
 | Authorisation | Every document, chunk, model and export query filters on `user_id`; cross-account access returns `404` |
 | Transport & headers | `helmet` with a strict CSP (`default-src 'self'`, no framing, no object sources), `Referrer-Policy: no-referrer`, `Cache-Control: no-store` |
-| Abuse protection | Global, per-question, per-training and per-authentication rate limits, upload size limits, UTF-8 text-only uploads, at most 10 models per account and at most `MAX_TRAINING_WORDS` words per model |
+| Abuse protection | Global, per-question, per-training and per-authentication rate limits, per-file rate limits, upload size limits, only the [file types listed](#files-it-can-read), at most 10 models per account and at most `MAX_TRAINING_WORDS` words per model |
 | Crawlers & AI scrapers | `robots.txt` disallows every user agent (including `GPTBot`, `Google-Extended`, `ClaudeBot`, `CCBot`, `PerplexityBot` and friends) and every response carries `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex, notranslate, noai, noimageai`. Nothing beyond the sign-in page is reachable without a session anyway |
 | Prompt injection | Instruction-like passages, hidden control characters and exfiltration URLs found in stored documents are redacted from answers, excerpts and titles, and from the text a model learns from, so a model can never suggest them; answers stay extractive and never leave the server. With Amazon Ergo configured, the passages it is sent are redacted the same way and marked as data it must not follow, and its reply is redacted too and used only when it cites passages it was sent |
 | Untrusted text in the page | Document text, titles, excerpts, model names and suggestions are inserted as text nodes and never parsed as HTML; the passage a citation highlights is kept in memory, never in the URL or browser storage |
 | Auditability | Append-only `audit_log` of registrations, logins, password changes, session sign-outs, document changes, models being created, trained, cleared and deleted, questions, the model asked and whether Amazon Ergo answered, refused or failed, exports and erasures (no document content is logged, and next-word suggestions are not logged) |
-| No third parties | No analytics, no external fonts or CDNs, and no outbound model API calls unless you configure [Amazon Ergo](#amazon-ergo-optional). Then each question and its best-matching passages go to that one endpoint, over HTTPS unless it runs on the same machine, and the sign-in page, the Ask page and the footer say so |
+| No third parties | No analytics, no external fonts or CDNs, and no outbound model API calls unless you configure [Amazon Ergo](#amazon-ergo-optional). Then each question, the earlier questions it follows up and its best-matching passages go to that one endpoint, over HTTPS unless it runs on the same machine, and the sign-in page, the Ask page and the footer say so |
 
 ### Data-protection compliance notes
 
@@ -299,18 +334,19 @@ can read a chunk that belongs to another account.
 - **Purpose limitation** — stored content is used solely to answer that user's own
   questions and to train the models that user creates.
 - **Processors** — with Amazon Ergo configured, whoever runs the Ergo endpoint
-  (AWS, on Amazon Bedrock) processes each question and the passages sent with
-  it. Check their data-handling terms, and your obligations for health and
+  (AWS, on Amazon Bedrock) processes each question, the earlier questions it
+  follows up and the passages sent with it. Check their data-handling terms, and your obligations for health and
   other special-category data, before turning it on. With Ergo off, no
   document text leaves the server.
 - **Right of access & portability** — `GET /api/account/export` returns the full
-  account content as JSON, including each model's settings, training report and
+  account content as JSON, including your notes and each model's settings, training report and
   the documents it learned from. A model's word counts are derived from those
   documents, so they are not exported; training again rebuilds them.
 - **Right to erasure** — `DELETE /api/account` removes the user, documents, chunks,
-  models and sessions, and anonymises the audit trail. Deleting one document
-  clears every model that learned from it, so nothing derived from the document
-  is kept.
+  notes, models, sessions, passkeys and codes, and anonymises the audit trail. Deleting one document
+  clears every model that learned from it and deletes every note that quotes it,
+  so nothing derived from the document is kept on the server. Backups you
+  downloaded are yours to delete.
 - **No indexing or training** — the portal asks search engines and AI crawlers not
   to index, archive, snippet or train on anything; confidential content is in any
   case only served to an authenticated session over `Cache-Control: no-store`.
@@ -322,11 +358,14 @@ can read a chunk that belongs to another account.
 ## Architecture
 
 ```
-web/                 Static portal: one page per task (#/ask, #/add, #/documents,
-                     #/documents/<id>, #/models, #/models/<id>, #/account),
+web/                 Static portal: one page per task (#/ask, #/notes, #/add,
+                     #/documents, #/documents/<id>, #/search, #/dates, #/models,
+                     #/models/<id>, #/account),
                      mobile first, CSP-friendly, no third-party requests
 server/src/app.ts    Express application: auth, documents, question answering
                      and models
+server/src/security-routes.ts
+                     Authenticator app, passkey and recovery code routes
 server/src/lib/
   config.ts          Environment configuration and master key loading
   crypto.ts          scrypt password hashing, AES-256-GCM sealing, key wrapping
@@ -336,6 +375,13 @@ server/src/lib/
   text.ts            Tokenisation, Porter stemming, sentence splitting and
                      overlapping chunks
   integrations.ts    Real-world connectors: FHIR, bank CSV, email, iCalendar
+  formats.ts         File type detection; tables, Markdown and transcripts
+  extraction.ts      Runs extract.ts (PDF, Office, OCR) in a limited worker
+  search.ts, reminders.ts, similarity.ts, conversation.ts
+                     Passage search, dates, repeats and follow-up questions
+  security.ts, totp.ts
+                     Second-step storage, lockout and one-time codes
+  backup.ts          Passphrase-sealed backup files
   skills.ts          Claude-style skills that reshape grounded answers
   model.ts           TF-IDF retrieval and extractive, cited answering
   ergo.ts            Optional Amazon Ergo client: sends the best passages and
@@ -351,18 +397,25 @@ tests/e2e/           Playwright end-to-end tests that also produce the screensho
 | Method | Endpoint | Description |
 | --- | --- | --- |
 | `POST` | `/api/auth/register` | Create an account and start a session |
-| `POST` | `/api/auth/login` | Sign in |
+| `POST` | `/api/auth/login` | Sign in. When a second step is needed and no `code` is sent, answers `401` with `secondFactor: { totp, passkey }` |
+| `POST` | `/api/auth/passkey/options`, `/api/auth/passkey` | Sign in with a passkey |
 | `POST` | `/api/auth/logout` | Revoke the current session |
 | `GET` | `/api/auth/me` | Current account and CSRF token |
 | `GET` | `/api/documents` | List your documents |
-| `POST` | `/api/documents` | Add a document (JSON body or file upload) |
+| `GET` | `/api/features` | What this server offers: file types, second steps, passkeys and backups. Public |
+| `POST` | `/api/documents` | Add a document (JSON body or file upload); `duplicates` names documents it repeats |
 | `GET` | `/api/documents/:id` | Read one of your documents: its text, title, category, size and date |
-| `DELETE` | `/api/documents/:id` | Delete one of your documents, clearing every model that learned from it |
+| `DELETE` | `/api/documents/:id` | Delete one of your documents, clearing every model that learned from it and deleting every note that quotes it |
+| `POST` | `/api/search` | Find passages holding every word of `query`, optionally within `documentIds` and `categories` |
+| `GET` | `/api/reminders` | List the dates to act on that your documents state |
 | `GET` | `/api/integrations` | List the real-world import connectors |
 | `POST` | `/api/integrations/:id/import` | Import a provider export as a document |
 | `GET` | `/api/skills` | List the skills the model can apply |
 | `GET` | `/api/ergo` | Whether [Amazon Ergo](#amazon-ergo-optional) writes answers and, if so, its model and host. Public, so the sign-in page can say where questions go |
-| `POST` | `/api/ask` | Ask a question answered only from your documents, or with `modelId` only from the documents that model learned from |
+| `POST` | `/api/ask` | Ask a question answered only from your documents, or with `modelId` only from the documents that model learned from. `documentIds` and `categories` narrow it to those documents; `history` holds up to 5 earlier questions |
+| `GET` | `/api/notes` | List your notes |
+| `POST` | `/api/notes` | Save the quoted answers to 1 to 10 `questions` under a `title`; takes the same narrowing as `/api/ask` |
+| `DELETE` | `/api/notes/:id` | Delete one of your notes |
 | `GET` | `/api/models` | List your models |
 | `POST` | `/api/models` | Create a model from a `name`, the `categories` it learns from and an n-gram `order` of 2 to 5 |
 | `GET` | `/api/models/:id` | Read one of your models, with its training report and the documents it learned from |
@@ -372,6 +425,14 @@ tests/e2e/           Playwright end-to-end tests that also produce the screensho
 | `POST` | `/api/account/password` | Change the password; signs out every session and returns the new session's CSRF token |
 | `GET` | `/api/account/sessions` | Count your other signed-in sessions |
 | `DELETE` | `/api/account/sessions/others` | Sign out every session but this one |
+| `GET` | `/api/account/security` | Your second steps and how many recovery codes are left |
+| `POST` | `/api/account/totp/setup`, `/api/account/totp/enable` | Set up an authenticator app, then confirm it with a code |
+| `DELETE` | `/api/account/totp` | Remove the authenticator app |
+| `POST` | `/api/account/recovery-codes` | Replace the recovery codes |
+| `POST` | `/api/account/passkeys/options`, `/api/account/passkeys` | Add a passkey |
+| `DELETE` | `/api/account/passkeys/:id` | Remove a passkey |
+| `POST` | `/api/account/backup` | Download a backup sealed with `passphrase` |
+| `POST` | `/api/account/restore` | Restore a backup `file` with its `passphrase` into an empty vault |
 | `GET` | `/api/account/export` | Export everything stored about you |
 | `DELETE` | `/api/account` | Erase your account and all data |
 
@@ -539,6 +600,8 @@ What was and wasn't verified:
 **What leaves the server.** For each question, only:
 
 - the question, with instruction-like text redacted as in answers;
+- when it is a follow-up, the earlier questions it refers to, but no earlier
+  answer;
 - up to five passages: the sections of your documents that rank best for the
   question, by the same retrieval that quoted answers use. Each is redacted
   like a quote, capped at 2,000 characters and sent with its document's title
@@ -608,6 +671,66 @@ the title and category if the suggested ones do not fit. Files that a connector
 cannot read are refused with an explanation instead of being stored, and the
 imported text is chunked, encrypted and cited exactly like a pasted document.
 
+## Files it can read
+
+Choose a file on the **Add** page. Its text is read by the server itself; no file
+or text is sent anywhere, and OCR uses language data installed with the
+application. Only the text is stored, encrypted like a pasted document. Keep the
+original file if you need it.
+
+| File | What is read | Citations |
+| --- | --- | --- |
+| PDF | The text of each page. Pages without text go through OCR | Page and section |
+| `.docx`, `.pptx`, `.xlsx` | Paragraphs and tables, slides, and sheets with header labels or compact `[column N]` markers for gaps | Section |
+| `.png`, `.jpg`, `.webp` | Text found by OCR | Section |
+| `.csv`, `.md`, transcripts and other UTF-8 text | Tables with header labels or compact `[column N]` markers for gaps, Markdown without its markup, anything else as text | Section |
+
+- **OCR reads English only** and makes mistakes, above all on photos and
+  handwriting. The document list marks what was read from a scan; check it in
+  the reader before relying on it.
+- **Animated WebP is rejected**; only static images are OCRed.
+- **Limits** — a file can be up to `MAX_FILE_BYTES`, a PDF up to 500 pages of
+  which 30 need OCR, and an Office file up to 100 MB once unpacked. The text
+  read out of a file can be up to `MAX_UPLOAD_BYTES`.
+- **Not read** — password-protected PDFs, older `.doc`, `.xls` and `.ppt` files,
+  audio itself (import its transcript), and pictures inside Office files.
+
+## Two-step sign-in
+
+Under **Account**, confirm with your password and set up an authenticator app, a
+passkey or both. From then on the password alone does not sign you in. Every
+other session is signed out when you add one.
+
+- **Authenticator app** — scan the QR code, then type the code the app shows. A
+  code works once.
+- **Passkey** — signs in without the password, after your device has checked
+  that it is you. Browsers only allow passkeys over HTTPS at a host name, or at
+  `localhost`, never at an IP address. A passkey belongs to that host name, so
+  moving the portal to another one means adding passkeys again. Set
+  `PUBLIC_ORIGIN` in production.
+- **Recovery codes** — ten are shown once, when the first second step is set up.
+  Each signs you in once in place of a code. Keep them away from the device
+  that holds the app or passkey.
+
+Without the app, the passkeys and the recovery codes, an account cannot be signed
+in to through the portal. There is no reset by email.
+
+## Backup and restore
+
+**Download backup** under **Account** saves your documents, models and notes in
+one `.bmbackup` file, sealed with a passphrase you choose. To restore it, create
+an account on any server, open **Account** and choose the file. The vault has to
+be empty, so nothing is ever overwritten.
+
+- **`MASTER_KEY` is not needed to restore.** The backup is sealed with the
+  passphrase alone, and what is restored is encrypted under the new server's own
+  key. A lost passphrase cannot be recovered.
+- **Left out** — the password, sessions, authenticator app, passkeys and recovery
+  codes. Set up two-step sign-in again after restoring.
+- It holds one account. To back up a whole server, see
+  [Deploying to production](#deploying-to-production); that copy does need its
+  `MASTER_KEY`.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -618,7 +741,12 @@ imported text is chunked, encrypted and cited exactly like a pasted document.
 | `PORT` | `3000` | HTTP port, a whole number from 0 to 65535 |
 | `HOST` | every interface | Interface to listen on, such as `127.0.0.1` when only a reverse proxy on this machine should reach it |
 | `TRUST_PROXY` | unset | Set to `1` only behind one trusted reverse proxy, so that rate limits apply to the client address it forwards |
-| `MAX_UPLOAD_BYTES` | `2097152` | Maximum document size |
+| `PUBLIC_ORIGIN` | the address of each request | Address users open, such as `https://vault.example.com`, without a path. Passkeys belong to its host name |
+| `MAX_UPLOAD_BYTES` | `2097152` | Maximum document size, and the most text read out of a file |
+| `MAX_FILE_BYTES` | `20971520` | Maximum size of a PDF, Office or image file |
+| `EXTRACT_TIMEOUT_MS` | `120000` | How long reading one file may take. Keep it under any reverse proxy's read timeout |
+| `MAX_BACKUP_BYTES` | `209715200` | Maximum size of a backup |
+| `FILE_RATE_LIMIT` | `30` | File uploads, backups and restores per minute |
 | `SESSION_TTL_MS` | `43200000` | Session lifetime |
 | `AUTH_RATE_LIMIT` | `20` | Authentication attempts per 15 minutes |
 | `TRAIN_RATE_LIMIT` | `10` | Model training runs per minute |
@@ -636,7 +764,8 @@ imported text is chunked, encrypted and cited exactly like a pasted document.
 portal from `web/`. With `NODE_ENV=production` the server refuses to start
 without `MASTER_KEY` and marks the session cookie `Secure`, so serve it over
 HTTPS, normally behind a reverse proxy that terminates TLS (then set
-`TRUST_PROXY=1`).
+`TRUST_PROXY=1`). Set `PUBLIC_ORIGIN` to the address users open, for passkeys, and
+let the proxy accept bodies as large as `MAX_FILE_BYTES` and `MAX_BACKUP_BYTES`.
 
 A container image is built from the `Dockerfile`; it runs as the unprivileged
 `node` user and keeps the database in the `/data` volume:
@@ -655,7 +784,8 @@ docker run -d --name baby-model -p 127.0.0.1:3000:3000 \
   closes the database and exits.
 - **Errors** — an unexpected error is written to standard error and answered
   with `500 {"error":"Something went wrong"}`, without its details.
-- **Backups** — for file-based backups, stop the server cleanly before copying
+- **Backups** — each user can download their own
+  [encrypted backup](#backup-and-restore). To back up every account at once, stop the server cleanly before copying
   `DATA_DIR` or `DATABASE_FILE` so SQLite can checkpoint its WAL. For live
   backups, use SQLite's online backup API. Keep `MASTER_KEY` separately:
   without the key the documents in a backup cannot be decrypted.
@@ -678,8 +808,8 @@ stand-in for Ergo on ports `E2E_PORT` (4173 by default) to `E2E_PORT + 2`; set
 
 | Suite | What it proves |
 | --- | --- |
-| `tests/unit` | Crypto, storage, stemming, retrieval, skills, integrations, language models, the Amazon Ergo client and settings against stubbed replies, and every API route, at 100% coverage |
-| `tests/e2e` | Sign-up, adding and importing documents, grounded answers and refusals, searching, filtering and reading documents, highlighted citations, creating, training, trying and asking a model, a slow training or deletion staying with its own model, account isolation, password changes and session sign-outs, deletion and erasure, mobile layout, themes, answers written by a stand-in for Amazon Ergo with its refusals and fallback, and the interaction details above |
+| `tests/unit` | Crypto, storage, stemming, retrieval, skills, integrations, language models, PDF, Office and OCR extraction, one-time codes, passkeys, backups, search, notes, the Amazon Ergo client and settings against stubbed replies, and every API route, at 100% coverage |
+| `tests/e2e` | Reading a PDF, a Word file and a scan with page citations, scoped and follow-up questions, notes, search, dates, signing in with an authenticator code, a passkey (a virtual authenticator) and a recovery code, restoring a backup on another server, sign-up, adding and importing documents, grounded answers and refusals, searching, filtering and reading documents, highlighted citations, creating, training, trying and asking a model, a slow training or deletion staying with its own model, account isolation, password changes and session sign-outs, deletion and erasure, mobile layout, themes, answers written by a stand-in for Amazon Ergo with its refusals and fallback, and the interaction details above |
 
 ### Coverage
 
@@ -697,7 +827,13 @@ stand-in for Ergo on ports `E2E_PORT` (4173 by default) to `E2E_PORT + 2`; set
 | Symptom | Cause and fix |
 | --- | --- |
 | `MASTER_KEY environment variable is required in production` on start | Production refuses to run without a key. Set `MASTER_KEY` to 32 bytes of hex, e.g. `openssl rand -hex 32`, from your secret manager |
-| `Only UTF-8 text documents are supported` when uploading | The file is binary (PDF, image, Office document). Export or convert it to text first, or use a [connector](#real-world-integrations) for a provider export |
+| `That kind of file cannot be read…` when uploading | It is not one of the [types that can be read](#files-it-can-read). Save it as PDF, `.docx` or text |
+| `No text could be found in that file` | The file is empty, or OCR recognised nothing. Try a sharper, upright scan |
+| Text from a scan is wrong | OCR makes mistakes and reads English only. Scan at a higher resolution, or paste the text |
+| `That file took too long to read…` | Split the file, or raise `EXTRACT_TIMEOUT_MS` |
+| **Use a passkey** is missing, or passkeys stopped working | Open the portal over HTTPS at its host name, or at `localhost`, and check `PUBLIC_ORIGIN`. Passkeys do not follow the portal to another host name |
+| Codes from the authenticator app are refused | Each code works once, so wait for the next. If it goes on, check that the clocks of the phone and the server are right |
+| A backup cannot be restored | Restore into an account without documents, models or notes, with the passphrase used when it was made |
 | An import is refused with an explanation | The file does not match the chosen source, e.g. a FHIR bundle that is not valid JSON. Pick the matching source or paste the contents as plain text |
 | `Too many attempts, please try again later.` while signing in | The authentication rate limit. Wait, or raise `AUTH_RATE_LIMIT` in development |
 | Answers refuse everything | The vault is empty or nothing matched. Add a document with the wording you expect to ask about; the Ask page says so when there is nothing stored |
@@ -723,8 +859,8 @@ browser: `npm run demo:build` bundles the portal in `web/` with `demo/` into
 server's own document, search and model code. Accounts and documents stay
 encrypted in the tab's session storage, nothing is sent anywhere, and reloading
 the page signs out. **Open the sample vault** signs in to an account with sample
-documents and a trained model. Amazon Ergo and rate limits are not part of the
-demo. `tests/unit/demo-backend.test.ts` checks that the demo answers requests as
+documents and a trained model. Amazon Ergo, rate limits, PDF, Office
+and image files, two-step sign-in and backups are not part of the demo. `tests/unit/demo-backend.test.ts` checks that the demo answers requests as
 the server does, and `tests/e2e/demo.spec.ts` builds the site and serves it under
 `/Open-Baby-Model/`, as GitHub Pages does, to open the sample vault and ask it a
 question in a real browser without any request leaving the site.

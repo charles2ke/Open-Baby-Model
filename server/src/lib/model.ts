@@ -1,3 +1,4 @@
+import { followUpChunks, resolveFollowUp, type FollowUp } from './conversation.js';
 import { selectSkill } from './skills.js';
 import { redactPromptInjection, splitSentences, terms } from './text.js';
 
@@ -7,6 +8,8 @@ export interface IndexedChunk {
   documentTitle: string;
   category: string;
   position: number;
+  /** The page the chunk is on, for documents that have pages. */
+  page?: number;
   text: string;
 }
 
@@ -19,6 +22,8 @@ export interface Citation {
   documentTitle: string;
   category: string;
   position: number;
+  /** The page the excerpt is on, for documents that have pages. */
+  page?: number;
   excerpt: string;
   score: number;
   /** The number an answer written by Amazon Ergo cites this passage by, as in `[2]`. */
@@ -41,6 +46,8 @@ export interface Answer {
    * directly because Ergo gave no usable one.
    */
   ergo?: { model: string; fallback?: boolean };
+  /** The earlier questions this one was read together with, when it follows up on them. */
+  followUpTo?: string;
   citations: Citation[];
 }
 
@@ -50,6 +57,26 @@ export const NO_ANSWER =
 /** The refusal when a question is asked of a model, which only answers from what it learned. */
 export const NO_MODEL_ANSWER =
   'This model can only answer from the documents it learned from, and none of them contain that information.';
+
+/** The refusal when a question was limited to some of the documents. */
+export const NO_SCOPED_ANSWER =
+  'I can only answer from the documents you selected, and none of them contain that information.';
+
+/** The refusal when a question was limited to some of the documents a model learned from. */
+export const NO_SCOPED_MODEL_ANSWER =
+  'I can only answer from the selected documents that this model learned from, and none of them contain that information.';
+
+/** Which documents a question may use: those named, and those in the categories named. */
+export interface Scope {
+  documentIds?: number[];
+  categories?: string[];
+}
+
+/** Keeps the chunks a scope selects. Nothing outside it is ranked, quoted or cited. */
+export function scopeChunks(chunks: IndexedChunk[], { documentIds = [], categories = [] }: Scope): IndexedChunk[] {
+  const ids = new Set(documentIds);
+  return chunks.filter((chunk) => ids.has(chunk.documentId) || categories.includes(chunk.category));
+}
 
 /** The lowest relevance at which a chunk may answer a question. */
 export const MINIMUM_SCORE = 0.05;
@@ -152,9 +179,14 @@ const SENTENCES_PER_EXCERPT = 3;
  * so the sentence naming the rare term asked about beats sentences that only
  * repeat a common one. Sentences scoring under half of the best are left out,
  * and the rest keep their document order so the excerpt still reads as the
- * document does.
+ * document does. With `required` terms, only sentences with one of them match.
  */
-function selectSentences(question: string, chunkText: string, weight: TermWeight): string[] {
+function selectSentences(
+  question: string,
+  chunkText: string,
+  weight: TermWeight,
+  required: string[] = [],
+): string[] {
   const queryTerms = new Set(terms(question));
   const sentences = splitSentences(chunkText);
   const matching = sentences
@@ -163,7 +195,8 @@ function selectSentences(question: string, chunkText: string, weight: TermWeight
       const score = [...queryTerms]
         .filter((term) => termsOfSentence.has(term))
         .reduce((sum, term) => sum + weight(term), 0);
-      return { sentence, index, score };
+      const relevant = required.length === 0 || required.some((term) => termsOfSentence.has(term));
+      return { sentence, index, score: relevant ? score : 0 };
     })
     .filter(({ score }) => score > 0);
   const best = matching.reduce((top, { score }) => Math.max(top, score), 0);
@@ -202,6 +235,7 @@ export function citeChunk(chunk: ScoredChunk, excerpt: string): Citation {
     documentTitle: redactPromptInjection(chunk.documentTitle),
     category: chunk.category,
     position: chunk.position,
+    ...(chunk.page === undefined ? {} : { page: chunk.page }),
     excerpt,
     score: Number(chunk.score.toFixed(4)),
   };
@@ -210,16 +244,22 @@ export function citeChunk(chunk: ScoredChunk, excerpt: string): Citation {
 /**
  * Builds an extractive, fully grounded answer. Every returned sentence comes
  * verbatim from the user's own documents; nothing is generated from outside
- * knowledge, and low-confidence matches return an explicit refusal.
+ * knowledge, and low-confidence matches return an explicit refusal. A
+ * follow-up is ranked together with the questions it follows, but only
+ * quotes sentences that say something about what it asks itself.
  */
 export function answerQuestion(
   question: string,
   chunks: IndexedChunk[],
   minimumScore = MINIMUM_SCORE,
   refusal = NO_ANSWER,
+  followUp?: FollowUp,
 ): Answer {
-  const safeQuestion = redactPromptInjection(question);
-  const scoring = scoreChunks(safeQuestion, chunks);
+  const ownQuestion = redactPromptInjection(question);
+  const safeQuestion = followUp
+    ? redactPromptInjection(`${followUp.context} ${question}`)
+    : ownQuestion;
+  const scoring = scoreChunks(safeQuestion, followUp ? followUpChunks(followUp, chunks) : chunks);
   const ranked = scoring.ranked.filter((chunk) => chunk.score >= minimumScore);
   if (ranked.length === 0) {
     return { answer: refusal, grounded: false, citations: [] };
@@ -230,7 +270,10 @@ export function answerQuestion(
   const quoted = new Map<number, Set<string>>();
   const top = ranked
     .slice(0, 3)
-    .map((chunk) => ({ chunk, sentences: selectSentences(safeQuestion, chunk.text, scoring.idf) }))
+    .map((chunk) => ({
+      chunk,
+      sentences: selectSentences(safeQuestion, chunk.text, scoring.idf, followUp?.terms),
+    }))
     .filter(({ chunk, sentences }) => {
       const seen = quoted.get(chunk.documentId) ?? new Set<string>();
       quoted.set(chunk.documentId, seen);
@@ -252,7 +295,7 @@ export function answerQuestion(
   const answer = excerpts.join(' ');
   // A skill may only reshape sentences that are already grounded in the user's
   // documents, so applying one cannot add anything the documents do not say.
-  const skill = selectSkill(safeQuestion);
+  const skill = selectSkill(ownQuestion);
   const shaped = skill?.apply(excerpts);
   return {
     answer: shaped ?? answer,
@@ -262,4 +305,11 @@ export function answerQuestion(
       citeChunk(chunk, redactPromptInjection(sentences.join(' '))),
     ),
   };
+}
+
+/** Quotes the documents. A question that follows up on earlier ones is read together with them. */
+export function quoteAnswer(question: string, history: string[], chunks: IndexedChunk[], refusal: string): Answer {
+  const followUp = resolveFollowUp(question, history);
+  const answer = answerQuestion(question, chunks, undefined, refusal, followUp);
+  return followUp ? { ...answer, followUpTo: followUp.context } : answer;
 }

@@ -75,9 +75,24 @@
               Show
             </button>
           </div>
+          <div id="second-step" hidden>
+            <p id="second-step-hint" class="notice"></p>
+            <label for="login-code">Code</label>
+            <input
+              id="login-code"
+              name="code"
+              type="text"
+              autocomplete="one-time-code"
+              aria-describedby="second-step-hint"
+              autocapitalize="off"
+              spellcheck="false"
+              maxlength="100"
+            />
+          </div>
           <div class="actions stack">
             <button id="login-button" type="submit">Sign in</button>
             <button id="register-button" type="button" class="secondary">Create account</button>
+            <button id="passkey-login-button" type="button" class="secondary" hidden>Use a passkey</button>
           </div>
         </form>
         <!-- Completed by app.js once the server says whether questions are sent to Amazon Ergo. -->
@@ -112,18 +127,83 @@
               <option value="">All my documents</option>
             </select>
           </div>
+          <details id="ask-scope" class="more" hidden>
+            <summary id="ask-scope-summary"></summary>
+            <p class="hint">
+              Tick categories, documents or both, and nothing else is used to answer. With nothing
+              ticked, everything is.
+            </p>
+            <fieldset class="choices">
+              <legend>Categories</legend>
+              <div id="ask-scope-categories" class="choice-grid"></div>
+            </fieldset>
+            <fieldset class="choices">
+              <legend>Documents</legend>
+              <div id="ask-scope-documents" class="choice-grid scroll"></div>
+            </fieldset>
+            <div class="actions">
+              <button id="ask-scope-clear" type="button" class="secondary small">Untick all</button>
+            </div>
+          </details>
           <div class="actions">
             <button id="ask-button" type="submit" class="primary-cta" disabled>Ask</button>
           </div>
         </form>
         <div id="answer" class="answer" tabindex="-1" hidden></div>
+        <div id="answer-actions" class="actions" hidden>
+          <button id="save-note-button" type="button" class="secondary small">Save as note</button>
+          <button id="new-conversation-button" type="button" class="secondary small">
+            Start over
+          </button>
+        </div>
+        <section id="earlier" class="page-section" aria-labelledby="earlier-heading" hidden>
+          <h2 id="earlier-heading">Earlier in this conversation</h2>
+          <div id="earlier-list"></div>
+        </section>
+        <p class="page-links"><a href="#/notes">Saved notes and briefings</a></p>
+      </section>
+
+      <section id="notes-page" class="page card" hidden>
+        <p class="back-link"><a href="#/ask"><span aria-hidden="true">←</span> Ask</a></p>
+        <h1 tabindex="-1">Notes and briefings</h1>
+        <p class="page-intro">
+          Answers you kept, quoted from your documents with their citations and encrypted like them.
+        </p>
+        <ul id="note-list" class="documents"></ul>
+
+        <section class="page-section" aria-labelledby="new-note-heading">
+          <h2 id="new-note-heading">Write a briefing</h2>
+          <form id="note-form">
+            <label for="note-title">Heading</label>
+            <input id="note-title" type="text" maxlength="200" autocomplete="off" required />
+            <label for="note-questions">What it should cover, one per line, up to 10</label>
+            <textarea
+              id="note-questions"
+              rows="4"
+              aria-describedby="note-hint"
+              placeholder="Summarise my blood panel&#10;Timeline of my vaccinations&#10;When does my insurance end?"
+              required
+            ></textarea>
+            <p id="note-hint" class="hint">
+              Each line is answered as on the Ask page, always by quoting your documents. Lines they
+              do not answer say so.
+            </p>
+            <label for="note-category">Drawn from</label>
+            <select id="note-category">
+              <option value="">All my documents</option>
+            </select>
+            <div class="actions">
+              <button id="create-note-button" type="submit">Write briefing</button>
+            </div>
+          </form>
+        </section>
       </section>
 
       <section id="add-page" class="page card" hidden>
         <h1 tabindex="-1">Add a document</h1>
         <p class="page-intro">
-          Paste text, upload a UTF-8 text file, or import an export from your bank, patient
-          portal, mail client or calendar.
+          Paste text, upload a file, or import an export from your bank, patient portal, mail
+          client or calendar.
         </p>
         <form id="upload-form">
           <label for="source">Source</label>
@@ -157,6 +237,10 @@
         <p class="page-intro">
           <span id="document-count">Everything stored in your vault</span>, encrypted at rest.
         </p>
+        <p class="page-links">
+          <a href="#/search">Search inside documents</a>
+          <a href="#/dates">Dates to act on</a>
+        </p>
         <div id="document-filters" class="filters" role="search" hidden>
           <div>
             <label for="document-search">Search titles</label>
@@ -177,6 +261,52 @@
         </div>
         <p id="document-filter-summary" class="hint" aria-live="polite" hidden></p>
         <ul id="document-list" class="documents"></ul>
+      </section>
+
+      <section id="search-page" class="page card" hidden>
+        <p class="back-link"><a href="#/documents"><span aria-hidden="true">←</span> All documents</a></p>
+        <h1 tabindex="-1">Search inside documents</h1>
+        <p class="page-intro">Finds every passage that has all of your words, in any of their forms.</p>
+        <form id="search-form" role="search">
+          <div class="filters">
+            <div>
+              <label for="search-query">Words to find</label>
+              <input
+                id="search-query"
+                type="search"
+                minlength="2"
+                maxlength="200"
+                autocomplete="off"
+                enterkeyhint="search"
+                required
+              />
+            </div>
+            <div>
+              <label for="search-category">Look in</label>
+              <select id="search-category">
+                <option value="">All categories</option>
+              </select>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="search-button" type="submit">Search</button>
+          </div>
+        </form>
+        <p id="search-summary" class="hint" aria-live="polite"></p>
+        <ul id="search-results" class="documents passages"></ul>
+      </section>
+
+      <section id="dates-page" class="page card" hidden>
+        <p class="back-link"><a href="#/documents"><span aria-hidden="true">←</span> All documents</a></p>
+        <h1 tabindex="-1">Dates to act on</h1>
+        <p class="page-intro">
+          Expiry, renewal and due dates your documents state, each with the sentence it comes from.
+        </p>
+        <ul id="date-list" class="documents passages"></ul>
+        <p class="hint">
+          Dates written like 5/6/2027 are read as month/day/year. Month-only deadlines are kept
+          at month precision. Nothing is sent to remind you, so check back here.
+        </p>
       </section>
 
       <section id="document-page" class="page card" hidden>
@@ -312,6 +442,111 @@
           </form>
         </section>
 
+        <section id="security-section" class="account-section" aria-labelledby="security-heading" hidden>
+          <h2 id="security-heading">Two-step sign-in</h2>
+          <p id="security-summary" class="hint"></p>
+          <ul id="passkey-list" class="documents"></ul>
+          <div id="recovery-panel" class="notice" hidden>
+            <p>
+              <strong>Keep these recovery codes somewhere safe.</strong> Each signs you in once if you
+              lose your phone or passkey, together with your password. They are not shown again.
+            </p>
+            <ul id="recovery-codes" class="codes"></ul>
+            <button id="recovery-download-button" type="button" class="secondary small">Download codes</button>
+          </div>
+          <form id="security-form">
+            <label for="security-password">Confirm with your password</label>
+            <input
+              id="security-password"
+              type="password"
+              autocomplete="current-password"
+              maxlength="200"
+              required
+            />
+            <div id="passkey-name-field">
+              <label for="passkey-name">Name for a new passkey</label>
+              <input id="passkey-name" type="text" maxlength="80" autocomplete="off" value="My passkey" />
+            </div>
+            <div class="actions stack">
+              <button type="submit" value="totp" id="totp-setup-button" class="secondary">
+                Set up authenticator app
+              </button>
+              <button type="submit" value="totp-remove" id="totp-remove-button" class="danger" hidden>
+                Remove authenticator app
+              </button>
+              <button type="submit" value="passkey" id="passkey-add-button" class="secondary">
+                Add a passkey
+              </button>
+              <button type="submit" value="codes" id="recovery-codes-button" class="secondary" hidden>
+                New recovery codes
+              </button>
+            </div>
+          </form>
+          <p id="passkey-unavailable" class="hint" hidden>
+            Passkeys need this portal to be opened over HTTPS at a host name, or at localhost.
+          </p>
+          <form id="totp-form" hidden>
+            <p class="hint">
+              Scan this with an authenticator app, or type in the key below it, then enter the code
+              the app shows.
+            </p>
+            <img id="totp-qr" class="qr" alt="QR code for your authenticator app" />
+            <p><code id="totp-secret"></code></p>
+            <label for="totp-code">Code from the app</label>
+            <input
+              id="totp-code"
+              type="text"
+              inputmode="numeric"
+              autocomplete="one-time-code"
+              maxlength="20"
+              required
+            />
+            <div class="actions">
+              <button id="totp-enable-button" type="submit">Turn on</button>
+            </div>
+          </form>
+        </section>
+
+        <section id="backup-section" class="account-section" aria-labelledby="backup-heading" hidden>
+          <h2 id="backup-heading">Backup and restore</h2>
+          <p class="hint">
+            A backup holds your documents, models and notes, encrypted with a passphrase only you
+            know. Without the passphrase nobody can open it, not even this server.
+          </p>
+          <form id="backup-form">
+            <label for="backup-passphrase">Backup passphrase (minimum 12 characters)</label>
+            <input
+              id="backup-passphrase"
+              type="password"
+              autocomplete="new-password"
+              minlength="12"
+              maxlength="200"
+              required
+            />
+            <label for="backup-passphrase-again">Repeat the passphrase</label>
+            <input
+              id="backup-passphrase-again"
+              type="password"
+              autocomplete="new-password"
+              minlength="12"
+              maxlength="200"
+              required
+            />
+            <div class="actions">
+              <button id="backup-button" type="submit" class="secondary">Download backup</button>
+            </div>
+          </form>
+          <form id="restore-form">
+            <label for="restore-file">Backup to restore, into an empty vault</label>
+            <input id="restore-file" type="file" accept=".bmbackup" required />
+            <label for="restore-passphrase">Its passphrase</label>
+            <input id="restore-passphrase" type="password" autocomplete="off" maxlength="200" required />
+            <div class="actions">
+              <button id="restore-button" type="submit" class="secondary">Restore backup</button>
+            </div>
+          </form>
+        </section>
+
         <section class="account-section" aria-labelledby="data-heading">
           <h2 id="data-heading">Your data</h2>
           <div class="actions stack">
@@ -319,8 +554,8 @@
             <button id="delete-account-button" type="button" class="danger">Delete account</button>
           </div>
           <p class="hint">
-            Exporting downloads every document you have stored and the settings of your models.
-            Deleting your account erases the account, its documents, its models and their
+            Exporting downloads every document and note you have stored and the settings of your models.
+            Deleting your account erases the account, its documents, notes and models and their
             encryption keys for good.
           </p>
         </section>

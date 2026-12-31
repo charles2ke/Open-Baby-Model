@@ -194,6 +194,8 @@ export function splitSentences(text: string): string[] {
     .filter((sentence) => sentence.length > 0);
 }
 
+export const MAX_CHUNK_CHARS = 600;
+
 /**
  * Groups sentences into chunks of up to `maxChars` characters, so that answers
  * keep enough context while remaining small enough to cite precisely. A chunk
@@ -204,7 +206,7 @@ export function splitSentences(text: string): string[] {
  * Sentences are kept on lines of their own, so a chunk splits back into
  * exactly the sentences of its document even where a line had no full stop.
  */
-export function chunkText(text: string, maxChars = 600): string[] {
+export function chunkText(text: string, maxChars = MAX_CHUNK_CHARS): string[] {
   const sentences = splitSentences(text);
   const chunks: string[] = [];
   let current = '';
@@ -221,6 +223,26 @@ export function chunkText(text: string, maxChars = 600): string[] {
     chunks.push(current);
   }
   return chunks;
+}
+
+/** One section of a document, with the page it is on when the document has pages. */
+export interface Section {
+  text: string;
+  page?: number;
+}
+
+/**
+ * Splits a document into the sections that are stored, ranked and cited. A
+ * form feed ends each page of a document read from a PDF; a section never
+ * runs over it, so that a citation can name the one page it quotes.
+ */
+export function sectionsOf(text: string): Section[] {
+  if (!text.includes('\f')) {
+    return chunkText(text).map((section) => ({ text: section }));
+  }
+  return text
+    .split('\f')
+    .flatMap((page, index) => chunkText(page).map((section) => ({ text: section, page: index + 1 })));
 }
 
 /** Marker left behind wherever instruction-like content has been removed. */

@@ -110,7 +110,7 @@ for (const nodeOnly of ['node:', 'process.', 'require(']) {
   }
 }
 
-for (const file of ['app.js', 'styles.css', 'theme-init.js']) {
+for (const file of ['app.js', 'passkeys.js', 'styles.css', 'theme-init.js']) {
   fs.copyFileSync(path.join(webDir, file), path.join(siteDir, file));
 }
 fs.copyFileSync(path.join(demoDir, 'demo.css'), path.join(siteDir, 'demo.css'));

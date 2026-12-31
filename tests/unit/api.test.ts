@@ -7,54 +7,11 @@ import type { Express } from 'express';
 import { createApp, findWebRoot, ROBOTS_TAG, SESSION_COOKIE, parseCookies } from '../../server/src/app.js';
 import { openDatabase } from '../../server/src/lib/db.js';
 import { MAX_MODELS } from '../../server/src/lib/store.js';
-import { generateDataKey } from '../../server/src/lib/crypto.js';
-import type { AppConfig } from '../../server/src/lib/config.js';
 import { NO_ANSWER, NO_MODEL_ANSWER } from '../../server/src/lib/model.js';
 import { REDACTED } from '../../server/src/lib/text.js';
-
-const PASSWORD = 'a-very-long-password';
-
-function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
-  return {
-    dataDir: '/tmp/baby-model-test',
-    databaseFile: ':memory:',
-    masterKey: generateDataKey(),
-    secureCookies: false,
-    maxUploadBytes: 64 * 1024,
-    sessionTtlMs: 60_000,
-    maxTrainingWords: 10_000,
-    ...overrides,
-  };
-}
-
-interface Session {
-  cookie: string;
-  csrfToken: string;
-}
-
-/** The session a response issued, through its cookie and CSRF token. */
-function sessionFrom(response: request.Response): Session {
-  return {
-    cookie: (response.headers['set-cookie'] as unknown as string[])[0].split(';')[0],
-    csrfToken: response.body.csrfToken,
-  };
-}
-
-async function register(app: Express, email: string): Promise<Session> {
-  return sessionFrom(
-    await request(app).post('/api/auth/register').send({ email, password: PASSWORD }).expect(201),
-  );
-}
-
-async function login(app: Express, email: string, password = PASSWORD): Promise<Session> {
-  return sessionFrom(
-    await request(app).post('/api/auth/login').send({ email, password }).expect(200),
-  );
-}
-
-function authed(app: Express, method: 'get' | 'post' | 'delete', url: string, session: Session) {
-  return request(app)[method](url).set('Cookie', session.cookie).set('X-CSRF-Token', session.csrfToken);
-}
+import { extractText } from '../../server/src/lib/extract.js';
+import { sampleZip } from '../sample-files.js';
+import { authed, login, PASSWORD, register, sessionFrom, testConfig, type Session } from './api-helpers.js';
 
 describe('api', () => {
   let app: Express;
@@ -292,6 +249,68 @@ describe('api', () => {
       .expect(413);
   });
 
+  it('enforces CSV and XLSX output budgets at the HTTP boundary', async () => {
+    const csvValue = '😀'.repeat(63);
+    const csvContent = `A,B\n${csvValue},${csvValue}`;
+    const csvExpected = `A; B\n${csvValue}; ${csvValue}`;
+    const csvLimit = Buffer.byteLength(csvExpected, 'utf8');
+    const csvApp = createApp({
+      config: testConfig({ maxUploadBytes: csvLimit }),
+      db: openDatabase(':memory:'),
+    });
+    const csvSession = await register(csvApp, 'csv-budget@example.com');
+    const csvSuccess = await authed(csvApp, 'post', '/api/documents', csvSession)
+      .field('category', 'other')
+      .attach('file', Buffer.from(csvContent), 'exact.csv')
+      .expect(201);
+    const storedCsv = await authed(csvApp, 'get', `/api/documents/${csvSuccess.body.document.id}`, csvSession).expect(200);
+    expect(storedCsv.body.document.content).toBe(csvExpected);
+    expect(Buffer.byteLength(storedCsv.body.document.content, 'utf8')).toBe(csvLimit);
+    await authed(csvApp, 'post', '/api/documents', csvSession)
+      .field('category', 'other')
+      .attach('file', Buffer.from(`A,B\n${'x'.repeat(250)},${'y'.repeat(250)}\nx,y`), 'expanded.csv')
+      .expect(413, { error: 'That file holds too much text. Split it into smaller files.' });
+
+    const workbook = (first: string, second?: string): Buffer =>
+      sampleZip({
+       'xl/worksheets/sheet1.xml': `<worksheet><row><c><v>${first}</v></c></row></worksheet>`,
+       ...(second
+         ? { 'xl/worksheets/sheet2.xml': `<worksheet><row><c><v>${second}</v></c></row></worksheet>` }
+         : {}),
+      });
+    const exactCell = 'x'.repeat(504);
+    const xlsxLimit = Buffer.byteLength(`Sheet 1\n${exactCell}`, 'utf8');
+    const xlsxApp = createApp({
+      config: testConfig({ maxUploadBytes: xlsxLimit }),
+      db: openDatabase(':memory:'),
+      extract: (data) => extractText(data, xlsxLimit),
+    });
+    const xlsxSession = await register(xlsxApp, 'xlsx-budget@example.com');
+    const xlsxSuccess = await authed(xlsxApp, 'post', '/api/documents', xlsxSession)
+      .field('category', 'other')
+      .attach('file', workbook(exactCell), 'exact.xlsx');
+    expect(xlsxSuccess.status, JSON.stringify(xlsxSuccess.body)).toBe(201);
+    const storedXlsx = await authed(xlsxApp, 'get', `/api/documents/${xlsxSuccess.body.document.id}`, xlsxSession).expect(200);
+    expect(storedXlsx.body.document.content).toBe(`Sheet 1\n${exactCell}`);
+    expect(Buffer.byteLength(storedXlsx.body.document.content, 'utf8')).toBe(xlsxLimit);
+    await authed(xlsxApp, 'post', '/api/documents', xlsxSession)
+      .field('category', 'other')
+      .attach('file', workbook('x'.repeat(300), 'y'.repeat(300)), 'expanded.xlsx')
+      .expect(413, { error: 'That file holds too much text. Split it into smaller files.' });
+  });
+
+  it('rejects supported binary documents larger than the document limit', async () => {
+    const smallApp = createApp({
+      config: testConfig({ maxFileBytes: 8, maxUploadBytes: 1024 }),
+      db: openDatabase(':memory:'),
+    });
+    const session = await register(smallApp, 'user@example.com');
+    await authed(smallApp, 'post', '/api/documents', session)
+      .field('category', 'health')
+      .attach('file', Buffer.from('%PDF-1.7\n'), 'large.pdf')
+      .expect(413, { error: 'Upload too large' });
+  });
+
   it('rejects malformed JSON bodies', async () => {
     const session = await register(app, 'user@example.com');
     await authed(app, 'post', '/api/ask', session)
@@ -355,6 +374,7 @@ describe('api', () => {
     await authed(app, 'delete', `/api/documents/${created.body.document.id}`, session).expect(200, {
       ok: true,
       clearedModels: 0,
+      deletedNotes: 0,
     });
     const list = await authed(app, 'get', '/api/documents', session).expect(200);
     expect(list.body.documents).toEqual([]);
@@ -781,6 +801,7 @@ describe('api', () => {
       await authed(app, 'delete', `/api/documents/${panel.id}`, session).expect(200, {
         ok: true,
         clearedModels: 1,
+        deletedNotes: 0,
       });
       const detail = await authed(app, 'get', `/api/models/${body.model.id}`, session).expect(200);
       expect(detail.body).toMatchObject({ model: { status: 'untrained', report: null }, documents: [] });

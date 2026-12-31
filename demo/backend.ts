@@ -11,8 +11,22 @@
  */
 // A namespace import, unlike the server's `{ z }`, lets the bundler leave out zod's locales.
 import * as z from 'zod';
+import { MAX_HISTORY } from '../server/src/lib/conversation.js';
+import { convertTextFile, FileTooLargeError, fileKind, type Source } from '../server/src/lib/formats.js';
 import { getIntegration, listIntegrations, runIntegration } from '../server/src/lib/integrations.js';
-import { answerQuestion, NO_ANSWER, NO_MODEL_ANSWER, type IndexedChunk } from '../server/src/lib/model.js';
+import {
+  NO_ANSWER,
+  NO_MODEL_ANSWER,
+  NO_SCOPED_ANSWER,
+  NO_SCOPED_MODEL_ANSWER,
+  quoteAnswer,
+  scopeChunks,
+  type IndexedChunk,
+  type Scope,
+} from '../server/src/lib/model.js';
+import { findReminders } from '../server/src/lib/reminders.js';
+import { searchChunks } from '../server/src/lib/search.js';
+import { findDuplicates, type Duplicate } from '../server/src/lib/similarity.js';
 import { listSkills } from '../server/src/lib/skills.js';
 import {
   DEFAULT_ORDER,
@@ -23,8 +37,8 @@ import {
   trainLanguageModel,
   type TrainingReport,
 } from '../server/src/lib/slm.js';
-import type { Category, DocumentSummary, ModelSummary, StoredDocument } from '../server/src/lib/store.js';
-import { chunkText, isPlainText } from '../server/src/lib/text.js';
+import type { Category, DocumentSummary, ModelSummary, Note, StoredDocument } from '../server/src/lib/store.js';
+import { isPlainText, sectionsOf } from '../server/src/lib/text.js';
 
 // Zod would otherwise try to compile its checks with `new Function`, which the page's CSP forbids.
 z.config({ jitless: true });
@@ -32,8 +46,10 @@ z.config({ jitless: true });
 /** The server's categories and limits, which live in modules a browser cannot load. */
 export const CATEGORIES = ['health', 'finance', 'professional', 'education', 'other'] as const satisfies readonly Category[];
 export const MAX_MODELS = 10;
+export const MAX_NOTES = 200;
 const MAX_TRAINING_WORDS = 100_000;
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
 /** The size at which multer refuses a text field of a form on the server: fields must stay under it. */
 const MAX_FIELD_BYTES = 1024 * 1024;
 
@@ -86,6 +102,7 @@ const SAMPLE_DOCUMENTS: Array<[title: string, category: Category, content: strin
 const credentialsSchema = z.object({
   email: z.string().email().max(320),
   password: z.string().min(12).max(200),
+  code: z.string().max(100).optional(),
 });
 
 const passwordChangeSchema = z.object({
@@ -99,10 +116,28 @@ const documentSchema = z.object({
   content: z.string().min(1),
 });
 
-const questionSchema = z.object({
-  question: z.string().trim().min(3).max(500),
+const scopeShape = {
+  documentIds: z.array(z.number().int().positive()).min(1).max(1000).optional(),
+  categories: z.array(z.enum(CATEGORIES)).min(1).max(CATEGORIES.length).optional(),
+};
+
+const questionText = z.string().trim().min(3).max(500);
+
+const askShape = {
   modelId: z.number().int().positive().optional(),
+  history: z.array(questionText).max(MAX_HISTORY).default([]),
+  ...scopeShape,
+};
+
+const questionSchema = z.object({ question: questionText, ...askShape });
+
+const noteSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  questions: z.array(questionText).min(1).max(10),
+  ...askShape,
 });
+
+const searchSchema = z.object({ query: z.string().trim().min(2).max(200), ...scopeShape });
 
 const modelSchema = z.object({
   name: z.string().trim().min(1).max(80),
@@ -145,9 +180,11 @@ interface VaultModel {
 interface Vault {
   documents: VaultDocument[];
   models: VaultModel[];
+  notes: Note[];
   nextDocumentId: number;
   nextChunkId: number;
   nextModelId: number;
+  nextNoteId: number;
 }
 
 interface Account {
@@ -204,6 +241,15 @@ class Refusal extends Error {
   ) {
     super(message);
   }
+}
+
+function refuse(status: number, message: string): never {
+  throw new Refusal(status, message);
+}
+
+/** The server features that a page without a server cannot offer, and that the portal hides here. */
+function unavailable(): never {
+  return refuse(501, 'The demo does not offer this. Run your own baby-model to use it.');
 }
 
 /** Where the demo keeps its encrypted accounts: the tab's session storage, or memory. */
@@ -293,45 +339,67 @@ function normaliseEmail(email: string): string {
 }
 
 function emptyVault(): Vault {
-  return { documents: [], models: [], nextDocumentId: 1, nextChunkId: 1, nextModelId: 1 };
+  return {
+    documents: [],
+    models: [],
+    notes: [],
+    nextDocumentId: 1,
+    nextChunkId: 1,
+    nextModelId: 1,
+    nextNoteId: 1,
+  };
 }
 
-function summary({ id, title, category, byteSize, createdAt }: DocumentSummary): DocumentSummary {
-  return { id, title, category, byteSize, createdAt };
+function summary({ id, title, category, byteSize, createdAt, source }: DocumentSummary): DocumentSummary {
+  return { id, title, category, byteSize, createdAt, ...(source ? { source } : {}) };
 }
 
-function stored({ id, title, category, byteSize, createdAt, content }: StoredDocument): StoredDocument {
-  return { id, title, category, byteSize, createdAt, content };
+function stored(document: StoredDocument): StoredDocument {
+  return { ...summary(document), content: document.content };
 }
 
-function addDocument(vault: Vault, title: string, category: Category, content: string): DocumentSummary {
+function addDocument(
+  vault: Vault,
+  title: string,
+  category: Category,
+  content: string,
+  source: Source = 'text',
+): DocumentSummary {
   const document: VaultDocument = {
     id: vault.nextDocumentId,
     title,
     category,
     byteSize: encoder.encode(content).byteLength,
     createdAt: new Date().toISOString(),
+    ...(source === 'text' ? {} : { source }),
     content,
     firstChunkId: vault.nextChunkId,
   };
   vault.documents.push(document);
   vault.nextDocumentId += 1;
-  vault.nextChunkId += chunkText(content).length;
+  vault.nextChunkId += sectionsOf(content).length;
   return summary(document);
 }
 
 /** The chunks of these documents, numbered and ordered as the server's. */
 function chunksOf(documents: VaultDocument[]): IndexedChunk[] {
   return documents.flatMap((document) =>
-    chunkText(document.content).map((text, position) => ({
+    sectionsOf(document.content).map((section, position) => ({
       chunkId: document.firstChunkId + position,
       documentId: document.id,
       documentTitle: document.title,
       category: document.category,
       position,
-      text,
+      ...section,
     })),
   );
+}
+
+/** The other documents that hold the same text as this one, or most of it, newest first. */
+function duplicatesOf(vault: Vault, { id }: DocumentSummary, content: string): { duplicates?: Duplicate[] } {
+  const others = vault.documents.filter((document) => document.id !== id).reverse();
+  const duplicates = findDuplicates(content, others);
+  return duplicates.length > 0 ? { duplicates } : {};
 }
 
 function findById<T extends { id: number }>(items: T[], param: string): T | undefined {
@@ -429,7 +497,10 @@ function readJson(body: RequestInit['body']): Record<string, unknown> {
 }
 
 /** Reads an upload's text fields and its one file, with the limits multer has on the server. */
-function upload({ body, form }: DemoRequest): { fields: Record<string, unknown>; file?: File } {
+function upload(
+  { body, form }: DemoRequest,
+  maxBytes = MAX_UPLOAD_BYTES,
+): { fields: Record<string, unknown>; file?: File } {
   if (!form) {
     return { fields: body };
   }
@@ -443,7 +514,7 @@ function upload({ body, form }: DemoRequest): { fields: Record<string, unknown>;
         throw new Refusal(413, 'Upload too large');
       }
       fields[name] = text;
-    } else if (name !== 'file' || file || value.size > MAX_UPLOAD_BYTES) {
+    } else if (name !== 'file' || file || value.size > maxBytes) {
       // Multer refuses a file under another name, a second file and one over the limit alike.
       throw new Refusal(413, 'Upload too large');
     } else {
@@ -567,7 +638,9 @@ export function createDemoBackend({
     if (request.method !== 'GET' && request.headers.get('x-csrf-token') !== session.csrfToken) {
       throw new Refusal(403, 'Invalid CSRF token');
     }
-    const vault = JSON.parse(decoder.decode(await open(session.key, account.vault))) as Vault;
+    const saved = JSON.parse(decoder.decode(await open(session.key, account.vault))) as Partial<Vault>;
+    // A vault saved before notes existed has none.
+    const vault = { ...emptyVault(), ...saved };
     return { token, session, account, vault };
   }
 
@@ -613,15 +686,35 @@ export function createDemoBackend({
   }
 
   async function createDocument(request: DemoRequest, visitor: Visitor): Promise<Reply> {
-    const { fields: body, file } = upload(request);
+    const { fields: body, file } = upload(request, MAX_FILE_BYTES);
+    let source: Source | undefined;
     let content = typeof body.content === 'string' ? body.content : '';
     let title = typeof body.title === 'string' ? body.title : '';
     if (file) {
       const bytes = await bytesOf(file);
-      if (!isPlainText(bytes)) {
-        throw new Refusal(415, 'Only UTF-8 text documents are supported');
+      if (fileKind(bytes)) {
+        throw new Refusal(415, 'This demo only reads text files. Your own baby-model also reads PDF and Office files and scans.');
       }
-      content = bytes.toString('utf8');
+      if (!isPlainText(bytes)) {
+        throw new Refusal(
+          415,
+          'That kind of file cannot be read. Import a PDF, a .docx, .pptx or .xlsx file, a PNG, JPEG or WebP scan, or UTF-8 text.',
+        );
+      }
+      if (bytes.length > MAX_UPLOAD_BYTES) {
+        throw new Refusal(413, 'Upload too large');
+      }
+      try {
+        ({ text: content, source } = convertTextFile(file.name, bytes.toString('utf8'), MAX_UPLOAD_BYTES));
+      } catch (error) {
+        if (error instanceof FileTooLargeError) {
+          throw new Refusal(413, error.message);
+        }
+        throw error;
+      }
+      if (encoder.encode(content).byteLength > MAX_UPLOAD_BYTES) {
+        throw new Refusal(413, 'That file holds too much text. Split it into smaller files.');
+      }
       // Browsers give a file's name without its path.
       title = title || file.name.slice(0, 200);
     }
@@ -629,9 +722,10 @@ export function createDemoBackend({
     if (!parsed.success) {
       throw new Refusal(400, 'A title, a supported category and content are required');
     }
-    const document = addDocument(visitor.vault, parsed.data.title, parsed.data.category, parsed.data.content);
+    const { vault } = visitor;
+    const document = addDocument(vault, parsed.data.title, parsed.data.category, parsed.data.content, source);
     await save(visitor);
-    return { status: 201, body: { document } };
+    return { status: 201, body: { document, ...duplicatesOf(vault, document, parsed.data.content) } };
   }
 
   async function importDocument(request: DemoRequest, visitor: Visitor): Promise<Reply> {
@@ -669,7 +763,14 @@ export function createDemoBackend({
       imported.content,
     );
     await save(visitor);
-    return { status: 201, body: { document, integration: integration.id } };
+    return {
+      status: 201,
+      body: {
+        document,
+        integration: integration.id,
+        ...duplicatesOf(visitor.vault, document, imported.content),
+      },
+    };
   }
 
   async function deleteDocument({ params: [id] }: DemoRequest, visitor: Visitor): Promise<Reply> {
@@ -687,18 +788,29 @@ export function createDemoBackend({
       model.trainedAt = null;
       model.documentIds = [];
     }
+    const kept = vault.notes.filter(
+      (note) => !note.entries.some(({ citations }) => citations.some((citation) => citation.documentId === document.id)),
+    );
+    const deletedNotes = vault.notes.length - kept.length;
+    vault.notes = kept;
     await save(visitor);
-    return { body: { ok: true, clearedModels: cleared.length } };
+    return { body: { ok: true, clearedModels: cleared.length, deletedNotes } };
   }
 
-  function ask({ body }: DemoRequest, { vault }: Visitor): Reply {
-    const parsed = questionSchema.safeParse(body);
-    if (!parsed.success) {
-      throw new Refusal(400, 'A question of at least 3 characters is required');
+  /** What a question may be answered from, as the server's `sourcesFor` gathers it. */
+  function sourcesFor(
+    vault: Vault,
+    { modelId, ...scope }: Scope & { modelId?: number },
+  ): { chunks: IndexedChunk[]; refusal: string; model?: { id: number; name: string } } {
+    const scoped = scope.documentIds !== undefined || scope.categories !== undefined;
+    if (!(scope.documentIds ?? []).every((id) => vault.documents.some((document) => document.id === id))) {
+      throw new Refusal(404, 'Document not found');
     }
-    const { question, modelId } = parsed.data;
     if (modelId === undefined) {
-      return { body: answerQuestion(question, chunksOf(vault.documents), undefined, NO_ANSWER) };
+      const chunks = chunksOf(vault.documents);
+      return scoped
+        ? { chunks: scopeChunks(chunks, scope), refusal: NO_SCOPED_ANSWER }
+        : { chunks, refusal: NO_ANSWER };
     }
     const model = vault.models.find((candidate) => candidate.id === modelId);
     if (!model) {
@@ -707,8 +819,67 @@ export function createDemoBackend({
     if (model.artifact === null) {
       throw new Refusal(409, 'Train this model before asking it.');
     }
-    const answer = answerQuestion(question, chunksOf(learnedFrom(vault, model)), undefined, NO_MODEL_ANSWER);
-    return { body: { ...answer, model: { id: model.id, name: model.name } } };
+    const chunks = chunksOf(learnedFrom(vault, model));
+    return {
+      ...(scoped
+        ? { chunks: scopeChunks(chunks, scope), refusal: NO_SCOPED_MODEL_ANSWER }
+        : { chunks, refusal: NO_MODEL_ANSWER }),
+      model: { id: model.id, name: model.name },
+    };
+  }
+
+  function ask({ body }: DemoRequest, { vault }: Visitor): Reply {
+    const parsed = questionSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new Refusal(400, 'A question of at least 3 characters is required');
+    }
+    const { question, history, ...scope } = parsed.data;
+    const { chunks, refusal, model } = sourcesFor(vault, scope);
+    return { body: { ...quoteAnswer(question, history, chunks, refusal), ...(model ? { model } : {}) } };
+  }
+
+  function search({ body }: DemoRequest, { vault }: Visitor): Reply {
+    const parsed = searchSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new Refusal(400, 'At least 2 characters to search for are required');
+    }
+    const { query, ...scope } = parsed.data;
+    return { body: searchChunks(query, sourcesFor(vault, scope).chunks) };
+  }
+
+  async function createNote({ body }: DemoRequest, visitor: Visitor): Promise<Reply> {
+    const parsed = noteSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new Refusal(400, 'A title and 1 to 10 questions of at least 3 characters are required');
+    }
+    const { vault } = visitor;
+    const { title, questions, history, ...scope } = parsed.data;
+    const { chunks, refusal } = sourcesFor(vault, scope);
+    const entries = questions.map((question) => ({
+      question,
+      ...quoteAnswer(question, history, chunks, refusal),
+    }));
+    if (!entries.some((entry) => entry.grounded)) {
+      throw new Refusal(422, 'Your documents do not answer any of that, so there is nothing to save.');
+    }
+    if (vault.notes.length >= MAX_NOTES) {
+      throw new Refusal(422, `You can have up to ${MAX_NOTES} notes. Delete one before saving another.`);
+    }
+    const note: Note = { id: vault.nextNoteId, title, createdAt: new Date().toISOString(), entries };
+    vault.notes.push(note);
+    vault.nextNoteId += 1;
+    await save(visitor);
+    return { status: 201, body: { note } };
+  }
+
+  async function deleteNote({ params: [id] }: DemoRequest, visitor: Visitor): Promise<Reply> {
+    const note = findById(visitor.vault.notes, id);
+    if (!note) {
+      throw new Refusal(404, 'Note not found');
+    }
+    visitor.vault.notes = visitor.vault.notes.filter((other) => other !== note);
+    await save(visitor);
+    return { body: { ok: true } };
   }
 
   async function newModel({ body }: DemoRequest, visitor: Visitor): Promise<Reply> {
@@ -777,6 +948,7 @@ export function createDemoBackend({
         models: [...vault.models]
           .reverse()
           .map((model) => ({ ...modelSummary(vault, model), documentIds: model.documentIds })),
+        notes: [...vault.notes].reverse(),
       },
     };
   }
@@ -833,6 +1005,11 @@ export function createDemoBackend({
     ['GET', '/api/health', () => ({ body: { status: 'ok' } })],
     // Questions are never sent to Amazon Ergo, or anywhere else, from the demo.
     ['GET', '/api/ergo', () => ({ body: { enabled: false } })],
+    [
+      'GET',
+      '/api/features',
+      () => ({ body: { files: false, secondFactor: false, passkeys: false, backup: false } }),
+    ],
     ['POST', '/api/auth/register', register],
     ['POST', '/api/auth/login', login],
     [
@@ -871,6 +1048,15 @@ export function createDemoBackend({
     ],
     ['DELETE', '/api/documents/:id', signedIn(deleteDocument)],
     ['POST', '/api/ask', signedIn(ask)],
+    ['POST', '/api/search', signedIn(search)],
+    [
+      'GET',
+      '/api/reminders',
+      signedIn((_request, { vault }) => ({ body: { reminders: findReminders(chunksOf(vault.documents)) } })),
+    ],
+    ['GET', '/api/notes', signedIn((_request, { vault }) => ({ body: { notes: [...vault.notes].reverse() } }))],
+    ['POST', '/api/notes', signedIn(createNote)],
+    ['DELETE', '/api/notes/:id', signedIn(deleteNote)],
     [
       'GET',
       '/api/models',
@@ -892,6 +1078,30 @@ export function createDemoBackend({
     ],
     ['DELETE', '/api/account/sessions/others', signedIn(signOutOthers)],
     ['DELETE', '/api/account', signedIn(deleteAccount)],
+    [
+      'GET',
+      '/api/account/security',
+      signedIn(() => ({ body: { totp: false, passkeys: [], recoveryCodesLeft: 0 } })),
+    ],
+    ...(
+      [
+        ['POST', '/api/account/totp/setup'],
+        ['POST', '/api/account/totp/enable'],
+        ['DELETE', '/api/account/totp'],
+        ['POST', '/api/account/recovery-codes'],
+        ['POST', '/api/account/passkeys/options'],
+        ['POST', '/api/account/passkeys'],
+        ['DELETE', '/api/account/passkeys/:id'],
+        ['POST', '/api/account/backup'],
+        ['POST', '/api/account/restore'],
+      ] as const
+    ).map(([method, path]) => [method, path, signedIn(unavailable)] as [string, string, ReturnType<typeof signedIn>]),
+    [
+      'POST',
+      '/api/auth/passkey/options',
+      () => refuse(409, 'Passkeys need the portal to be opened at a host name rather than an IP address'),
+    ],
+    ['POST', '/api/auth/passkey', () => refuse(401, 'That passkey could not be used to sign in')],
   ];
   // Matched as Express matches them: case-insensitively, with or without a trailing slash.
   const patterns = routes.map(

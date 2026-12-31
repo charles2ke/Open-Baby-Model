@@ -27,13 +27,15 @@ documents, and test only against your own instance.
 
 ## Threat model and controls
 
-- **Confidentiality** — documents, chunks and trained models are encrypted at
+- **Confidentiality** — documents, chunks, notes, authenticator app secrets and
+  trained models are encrypted at
   rest with AES-256-GCM under a per-user data key wrapped by the server
   `MASTER_KEY`; the SQLite file is `0600` inside a `0700` directory. A model's
   name, categories and training report, which holds only counts, are stored
   unencrypted, like document titles.
 - **Amazon Ergo (optional)** — off unless `ERGO_BASE_URL` is set. When it is,
-  each question that matches the documents is sent, with at most five of the
+  each question that matches the documents is sent, with the earlier questions
+  it follows up and at most five of the
   best-matching passages and their titles and categories, to that endpoint and
   nowhere else. HTTPS is required unless the endpoint is on the same machine,
   credentials in the URL are rejected, redirects are refused so that neither
@@ -44,6 +46,17 @@ documents, and test only against your own instance.
 - **Authentication** — `scrypt` password hashing, 256-bit session tokens stored
   only as SHA-256 hashes, `HttpOnly` + `SameSite=Strict` (+ `Secure` in
   production) cookies with server-side expiry.
+- **Second step** — optional authenticator app codes that work once, passkeys
+  with user verification required, and one-time recovery codes stored as SHA-256
+  hashes. Changing them needs the password, and adding an app or passkey signs
+  out every other session. Ten wrong codes in a row lock codes for 15 minutes.
+- **Untrusted files** — a file's type is taken from its content. PDF, Office and
+  image files are read in a worker thread with memory and time limits, at most
+  two at once, with caps on pages and unpacked size. A worker thread bounds
+  resources; it is not a security sandbox.
+- **Backups** — sealed with AES-256-GCM under a key derived with `scrypt` from
+  the user's passphrase, which is not stored. They leave out every credential,
+  and restore only into an empty vault.
 - **Session revocation** — changing the password requires the current one, is
   rate limited like sign-in, and signs out every session before starting a
   fresh one with a new CSRF token, so a stolen session token stops working
@@ -55,10 +68,11 @@ documents, and test only against your own instance.
   returns `404`. A model learns only from its owner's documents and answers
   only from the documents it learned from.
 - **Derived data** — deleting a document clears, in the same transaction, every
-  model that learned from it, so nothing derived from the document outlives it.
-  Erasing the account deletes every model.
-- **Abuse** — global, per-question, per-training and per-authentication rate
-  limits, upload size caps, UTF-8 text-only uploads, at most 10 models per
+  model that learned from it and deletes every note that quotes it, so nothing
+  derived from the document outlives it on the server. Erasing the account
+  deletes every model and note. Downloaded backups are out of its reach.
+- **Abuse** — global, per-question, per-file, per-training and
+  per-authentication rate limits, upload size caps, a fixed list of file types, at most 10 models per
   account and at most `MAX_TRAINING_WORDS` words per model.
 - **Browser hardening** — `helmet` with a strict CSP (`default-src 'self'`, no
   framing, no object sources), `Referrer-Policy: no-referrer`,
@@ -85,6 +99,15 @@ documents, and test only against your own instance.
 
 ## Known residual risks
 
+- PDF, image and archive parsers are large third-party libraries that run with
+  the server's privileges. Keep dependencies updated, and run the server as an
+  unprivileged user, as the container image does.
+- A backup is only as strong as its passphrase: whoever has the file can guess
+  at it offline.
+- Someone who knows the password can lock an account's codes for 15 minutes at a
+  time by sending wrong ones. Passkeys keep working.
+- An account that has lost its app, passkeys and recovery codes cannot be
+  signed in to.
 - Registering an email that already has a vault returns `409`, so a determined
   attacker can still probe whether an address is registered. Responses are kept
   generic and the work is equalised, but only an out-of-band confirmation flow

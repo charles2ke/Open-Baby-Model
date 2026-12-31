@@ -76,9 +76,25 @@ describe('store', () => {
     const other = store.createUser('other@example.com', 'another-long-password');
     const doc = store.addDocument(owner, 'Payslip', 'finance', 'Net pay 4200 EUR per month.');
     expect(store.deleteDocument(other, doc.id)).toBeUndefined();
-    expect(store.deleteDocument(owner, doc.id)).toEqual({ clearedModels: 0 });
+    expect(store.deleteDocument(owner, doc.id)).toEqual({ clearedModels: 0, deletedNotes: 0 });
     expect(store.deleteDocument(owner, doc.id)).toBeUndefined();
     expect(store.chunksForUser(owner)).toHaveLength(0);
+  });
+
+  it('leaves the database writable when an oversized duplicate scan is skipped', () => {
+    const db = openDatabase(':memory:');
+    const store = new Store(db, generateDataKey());
+    const owner = store.createUser('owner@example.com', 'a-very-long-password');
+    const content = 'The mortgage rate is four percent.';
+    const original = store.addDocument(owner, 'Mortgage', 'finance', content);
+
+    expect(store.duplicatesOf(owner, original.id, 'x'.repeat(5 * 1024 * 1024 + 1))).toEqual([]);
+    const copy = store.addDocument(owner, 'Mortgage copy', 'finance', content);
+    expect(store.duplicatesOf(owner, copy.id, content)).toEqual([
+      { id: original.id, title: original.title, identical: true },
+    ]);
+    expect(store.deleteDocument(owner, copy.id)).toEqual({ clearedModels: 0, deletedNotes: 0 });
+    db.close();
   });
 
   it('manages sessions, expiry and revocation', () => {
@@ -255,7 +271,7 @@ describe('models', () => {
     const health = store.createModel(owner.id, 'Health', ['health'], 2);
     [money, everything, health].forEach(({ id }) => store.trainModel(owner, id, 1000));
 
-    expect(store.deleteDocument(owner, payslip.id)).toEqual({ clearedModels: 2 });
+    expect(store.deleteDocument(owner, payslip.id)).toEqual({ clearedModels: 2, deletedNotes: 0 });
     for (const { id } of [money, everything]) {
       expect(store.getModel(owner.id, id)).toMatchObject({
         status: 'untrained',

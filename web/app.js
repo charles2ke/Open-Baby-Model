@@ -1,9 +1,21 @@
+import { createPasskey, passkeysSupported, usePasskey } from './passkeys.js';
+
 const state = {
   csrfToken: '',
+  authPending: false,
+  backupOwner: undefined,
+  busySessionOwners: new Map(),
   email: '',
   integrations: [],
   documents: [],
   models: [],
+  // What this server offers; the demo website has no server and offers none of it.
+  features: { files: false, secondFactor: false, passkeys: false, backup: false },
+  // Questions asked since the visitor last started over, with their answers.
+  conversation: [],
+  // The only documents and categories to answer from; everything when both are empty.
+  scope: { categories: new Set(), documentIds: new Set() },
+  searchSequence: 0,
   ergoReady: false,
   statusRoute: '',
   // The document the reader shows, and what an answer quoted from it.
@@ -21,6 +33,8 @@ const state = {
 
 const ROUTES = ['ask', 'add', 'documents', 'models', 'account'];
 const DEFAULT_ROUTE = 'ask';
+/** Pages reached from another page rather than the tab bar, with the tab each belongs to. */
+const SUBPAGES = { notes: 'ask', search: 'documents', dates: 'documents' };
 const SIGNIN_ROUTE = 'signin';
 /** A single stored document, opened from the list or from an answer's citation. */
 const READER_ROUTE = 'document';
@@ -106,7 +120,80 @@ async function busy(button, label, action) {
   }
 }
 
-async function api(path, { method = 'GET', body, form } = {}) {
+/** Keeps one session-owned side effect from restoring another session's busy control. */
+async function busySession(button, label, action, sessionToken) {
+  const previous = state.busySessionOwners.get(button);
+  const owner = { original: previous?.original ?? button.textContent };
+  state.busySessionOwners.set(button, owner);
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  button.textContent = label;
+  try {
+    await action();
+  } finally {
+    if (state.busySessionOwners.get(button) === owner && state.csrfToken === sessionToken) {
+      state.busySessionOwners.delete(button);
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      button.textContent = owner.original;
+    }
+  }
+}
+
+/** Releases session-owned controls before a new session is shown. */
+function resetBusyControls() {
+  for (const [button, owner] of state.busySessionOwners) {
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+    button.textContent = owner.original;
+  }
+  state.busySessionOwners.clear();
+}
+
+/** Keeps one backup request's button state from being overwritten by an older request. */
+async function busyBackup(button, label, action) {
+  const previous = state.backupOwner;
+  const owner = { original: previous?.original ?? button.textContent };
+  state.backupOwner = owner;
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  button.textContent = label;
+  try {
+    await action();
+  } finally {
+    if (state.backupOwner === owner) {
+      state.backupOwner = undefined;
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      button.textContent = owner.original;
+    }
+  }
+}
+
+/** Releases the backup control when its session ends; late work loses ownership. */
+function resetBackupControl() {
+  const owner = state.backupOwner;
+  state.backupOwner = undefined;
+  const button = $('backup-button');
+  button.disabled = false;
+  button.removeAttribute('aria-busy');
+  button.textContent = owner?.original ?? button.textContent;
+}
+
+/** Keeps one sign-in attempt active across password, registration and passkey controls. */
+async function runAuth(button, label, action) {
+  if (state.authPending) {
+    return;
+  }
+  state.authPending = true;
+  try {
+    await busy(button, label, action);
+  } finally {
+    state.authPending = false;
+  }
+}
+
+async function api(path, { method = 'GET', body, form, file = false } = {}) {
   const headers = {};
   if (state.csrfToken) {
     headers['X-CSRF-Token'] = state.csrfToken;
@@ -119,11 +206,24 @@ async function api(path, { method = 'GET', body, form } = {}) {
     payload = JSON.stringify(body);
   }
   const response = await fetch(path, { method, headers, body: payload, credentials: 'same-origin' });
+  if (file && response.ok) {
+    return response;
+  }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data.error || 'Request failed');
+    // Signing in reads from the details which second step the account needs.
+    throw Object.assign(new Error(data.error || 'Request failed'), { details: data });
   }
   return data;
+}
+
+/** Hands the visitor a file to keep. */
+function download(blob, name) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 0);
 }
 
 /**
@@ -131,19 +231,21 @@ async function api(path, { method = 'GET', body, form } = {}) {
  * action started on is captured up front and handed to the action, so slow
  * requests report on the page that initiated them or not at all.
  */
-async function guard(action) {
+async function guard(action, sessionToken) {
   const origin = currentRoute();
   try {
     await action(origin);
   } catch (error) {
-    setStatus(error.message, true, origin);
+    if (sessionToken === undefined || state.csrfToken === sessionToken) {
+      setStatus(error.message, true, origin);
+    }
   }
 }
 
 /** Reads the page path from the location hash, e.g. `#/documents/7` -> `documents/7`. */
 function pathFromHash() {
   const path = window.location.hash.replace(/^#\/?/, '');
-  return ROUTES.includes(path) || READER_PATH.test(path) || MODEL_PATH.test(path) ? path : DEFAULT_ROUTE;
+  return ROUTES.includes(path) || Object.hasOwn(SUBPAGES, path) || READER_PATH.test(path) || MODEL_PATH.test(path) ? path : DEFAULT_ROUTE;
 }
 
 /** Reads the route from the location hash, e.g. `#/documents` -> `documents`. */
@@ -169,7 +271,7 @@ function render() {
   if (state.statusRoute !== '' && state.statusRoute !== route) {
     setStatus('');
   }
-  for (const name of [SIGNIN_ROUTE, ...ROUTES, READER_ROUTE, MODEL_ROUTE]) {
+  for (const name of [SIGNIN_ROUTE, ...ROUTES, ...Object.keys(SUBPAGES), READER_ROUTE, MODEL_ROUTE]) {
     const page = $(`${name}-page`);
     const active = name === route;
     page.hidden = !active;
@@ -179,7 +281,7 @@ function render() {
   }
   $('tabbar').hidden = !signedIn;
   // An open document or model still belongs to its section.
-  const section = route === READER_ROUTE ? 'documents' : route === MODEL_ROUTE ? 'models' : route;
+  const section = { [READER_ROUTE]: 'documents', [MODEL_ROUTE]: 'models', ...SUBPAGES }[route] ?? route;
   for (const name of ROUTES) {
     const tab = $(`tab-${name}`);
     tab.classList.toggle('active', name === section);
@@ -206,8 +308,19 @@ function render() {
   if (route === 'models') {
     guard(refreshModels);
   }
+  // Recovery codes and the key of an authenticator app are gone once the page is left.
+  clearSecurityForms();
   if (route === 'account') {
     guard(refreshSessions);
+    if (state.features.secondFactor) {
+      guard(refreshSecurity);
+    }
+  }
+  if (route === 'notes') {
+    guard(refreshNotes);
+  }
+  if (route === 'dates') {
+    guard(refreshDates);
   }
 }
 
@@ -222,6 +335,8 @@ function navigate(path) {
 }
 
 function showSignedIn(session, path = pathFromHash()) {
+  resetBusyControls();
+  resetBackupControl();
   state.csrfToken = session.csrfToken;
   state.email = session.email;
   $('session-email').textContent = session.email;
@@ -237,15 +352,24 @@ function hidePassword() {
 }
 
 function showSignedOut() {
+  resetBusyControls();
+  resetBackupControl();
   state.csrfToken = '';
   state.email = '';
   $('session-email').textContent = '';
   $('account-username').value = '';
-  const answer = $('answer');
-  answer.replaceChildren();
-  answer.hidden = true;
+  startOver();
+  state.scope = { categories: new Set(), documentIds: new Set() };
+  $('ask-scope').open = false;
   $('question').value = '';
+  $('note-form').reset();
+  $('note-list').replaceChildren();
+  $('date-list').replaceChildren();
+  clearSearch();
+  $('passkey-list').replaceChildren();
+  $('security-summary').textContent = '';
   hidePassword();
+  hideSecondStep();
   clearPasswordChange();
   $('sessions-summary').textContent = '';
   state.documents = [];
@@ -255,6 +379,7 @@ function showSignedOut() {
   $('document-list').replaceChildren();
   applyDocumentCount(0);
   renderCategoryCounts();
+  renderScope();
   state.models = [];
   renderModels();
   renderModelOptions();
@@ -298,11 +423,16 @@ function applyDocumentCount(count) {
 }
 
 async function refreshDocuments() {
+  const token = state.csrfToken;
   const { documents } = await api('/api/documents');
+  if (state.csrfToken !== token) {
+    return;
+  }
   state.documents = documents;
   applyDocumentCount(documents.length);
   renderDocuments();
   renderCategoryCounts();
+  renderScope();
 }
 
 /** A comparable form of free text, so case and Unicode variants still match. */
@@ -361,6 +491,15 @@ function renderDocuments() {
   list.replaceChildren(...shown.map(documentItem));
 }
 
+/** What a document was read from, where its text may differ from the original for it. */
+const SOURCE_NOTES = {
+  pdf: 'read from a PDF',
+  docx: 'read from a Word document',
+  pptx: 'read from a presentation',
+  xlsx: 'read from a spreadsheet',
+  scan: 'read from a scan',
+};
+
 /** A stored document's category, title and size, linked to the reader. */
 function documentLabel(doc) {
   const label = document.createElement('span');
@@ -375,7 +514,9 @@ function documentLabel(doc) {
   const meta = document.createElement('span');
   meta.className = 'document-meta';
   const added = formatDate(doc.createdAt);
-  meta.textContent = added ? `${formatBytes(doc.byteSize)} · added ${added}` : formatBytes(doc.byteSize);
+  meta.textContent = [formatBytes(doc.byteSize), added && `added ${added}`, SOURCE_NOTES[doc.source]]
+    .filter(Boolean)
+    .join(' · ');
   label.append(badge, title, meta);
   return label;
 }
@@ -396,18 +537,20 @@ function documentItem(doc) {
   remove.addEventListener('click', () =>
     guard(async (origin) => {
       // Deleting a document is irreversible, so it is always confirmed.
-      if (!window.confirm(`Delete “${doc.title}” permanently?`)) {
+      if (!window.confirm(`Delete “${doc.title}” permanently? Notes that quote it are deleted too.`)) {
         return;
       }
       let cleared = 0;
+      let deletedNotes = 0;
       await busy(remove, 'Deleting…', async () => {
-        ({ clearedModels: cleared } = await api(`/api/documents/${doc.id}`, { method: 'DELETE' }));
+        ({ clearedModels: cleared, deletedNotes } = await api(`/api/documents/${doc.id}`, { method: 'DELETE' }));
       });
       // A model cannot keep what it learned from a document that is gone.
+      const notes = deletedNotes > 0 ? ` ${plural(deletedNotes, 'note')} that quoted it ${deletedNotes === 1 ? 'was' : 'were'} deleted.` : '';
       setStatus(
         cleared === 0
-          ? 'Document deleted.'
-          : `Document deleted. ${plural(cleared, 'model')} that learned from it ${cleared === 1 ? 'was' : 'were'} cleared and ${cleared === 1 ? 'needs' : 'need'} training again.`,
+          ? `Document deleted.${notes}`
+          : `Document deleted.${notes} ${plural(cleared, 'model')} that learned from it ${cleared === 1 ? 'was' : 'were'} cleared and ${cleared === 1 ? 'needs' : 'need'} training again.`,
         false,
         origin,
       );
@@ -424,7 +567,7 @@ function documentItem(doc) {
 // The server quotes documents sentence by sentence, normalised and with
 // invisible characters removed; the reader mirrors that to find the quotes.
 // Written without lookbehind, which older Safari versions cannot parse.
-const SENTENCE_BREAK = /([.!?])\s+|\r?\n+/g;
+const SENTENCE_BREAK = /([.!?])\s+|\r?\n+|\f/g;
 const INVISIBLE_CHARACTERS = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
 
 /** Where each sentence of a text starts and ends, split as the server splits it. */
@@ -523,12 +666,21 @@ function containsSentence(excerpt, key) {
   return false;
 }
 
-/** Rebuilds the server's 600-character sections from the document's sentence ranges. */
-function sectionRanges(ranges) {
+/**
+ * Rebuilds the server's 600-character sections from the document's sentence
+ * ranges. A form feed ends each page of a PDF, and no section runs over one.
+ */
+function sectionRanges(text, ranges) {
   const sections = [];
   let current = [];
   let length = 0;
   for (const range of ranges) {
+    const last = current[current.length - 1];
+    if (last && text.slice(last[1], range[0]).includes('\f')) {
+      sections.push(current);
+      current = [];
+      length = 0;
+    }
     const size = range[1] - range[0];
     if (current.length && length + size + 1 > 600) {
       sections.push(current);
@@ -548,7 +700,7 @@ function sectionRanges(ranges) {
 
 /** Maps an end in the normalized section back to the original document. */
 function cappedRanges(text, ranges, position, sourceEnd) {
-  const section = sectionRanges(ranges)[position] ?? [];
+  const section = sectionRanges(text, ranges)[position] ?? [];
   const result = [];
   let remaining = sourceEnd;
   for (const [start, end] of section) {
@@ -586,22 +738,45 @@ function fillReader(text, excerpt, highlight) {
   if (highlight?.sourceEnd !== undefined) {
     quoted = cappedRanges(text, ranges, highlight.position, highlight.sourceEnd);
   } else {
-    const keys = ranges.map(([start, end]) => quoteKey(text.slice(start, end)));
-    const used = excerpt === '' ? [] : spellOut(excerpt, keys);
+    const keyOf = ([start, end]) => quoteKey(text.slice(start, end));
+    const keys = ranges.map(keyOf);
+    // The section cited comes first, as other pages may repeat its words.
+    const section = (highlight && sectionRanges(text, ranges)[highlight.position]) ?? [];
+    const inSection = excerpt === '' ? undefined : spellOut(excerpt, section.map(keyOf));
+    const used = inSection
+      ? inSection.map((index) => ranges.indexOf(section[index]))
+      : excerpt === ''
+        ? []
+        : spellOut(excerpt, keys);
     // Where redaction changed the quote, the sentences it still holds whole are marked.
     quoted = used
       ? used.map((index) => ranges[index])
       : ranges.filter((_, index) => containsSentence(excerpt, keys[index]));
   }
   const nodes = [];
+  let page = 1;
+  // Text between quotes, with a line where each page of a PDF ends.
+  const addText = (from, to) => {
+    const end = to === text.length && text.endsWith('\f') ? Math.max(from, to - 1) : to;
+    const [first, ...rest] = text.slice(from, end).split('\f');
+    nodes.push(first);
+    for (const part of rest) {
+      const line = document.createElement('span');
+      line.className = 'page-break';
+      page += 1;
+      line.textContent = `Page ${page}`;
+      nodes.push(line, part);
+    }
+  };
   let cursor = 0;
   for (const [start, end] of quoted) {
     const mark = document.createElement('mark');
     mark.textContent = text.slice(start, end);
-    nodes.push(text.slice(cursor, start), mark);
+    addText(cursor, start);
+    nodes.push(mark);
     cursor = end;
   }
-  nodes.push(text.slice(cursor));
+  addText(cursor, text.length);
   $('reader-content').replaceChildren(...nodes);
   return quoted.length > 0 ? $('reader-content').querySelector('mark') : null;
 }
@@ -625,14 +800,21 @@ async function openDocument(documentId) {
   const stored = reply.document;
   $('reader-title').textContent = stored.title;
   const added = formatDate(stored.createdAt);
-  $('reader-meta').textContent = [stored.category, formatBytes(stored.byteSize), added && `added ${added}`]
+  $('reader-meta').textContent = [
+    stored.category,
+    formatBytes(stored.byteSize),
+    added && `added ${added}`,
+    stored.source === 'scan'
+      ? 'read from a scan, so check anything important against the original'
+      : SOURCE_NOTES[stored.source],
+  ]
     .filter(Boolean)
     .join(' · ');
   const first = fillReader(stored.content, highlight?.excerpt ?? '', highlight);
   // An answer Amazon Ergo wrote drew on the passage rather than quoting it.
   $('reader-note').textContent = highlight?.written
     ? 'The passage your answer cited is highlighted.'
-    : 'The passage your answer quoted is highlighted.';
+    : (highlight?.note ?? 'The passage your answer quoted is highlighted.');
   $('reader-note').hidden = first === null;
   first?.scrollIntoView({ block: 'center' });
 }
@@ -1010,7 +1192,11 @@ function closeModel() {
 
 /** Says how many other devices or browsers are signed in to the account. */
 async function refreshSessions() {
+  const token = state.csrfToken;
   const { others } = await api('/api/account/sessions');
+  if (state.csrfToken !== token) {
+    return;
+  }
   $('sessions-summary').textContent =
     others === 0
       ? 'No other session is signed in to your account.'
@@ -1047,13 +1233,22 @@ function selectedIntegration() {
 /** Adapts the Add form to the selected source: hints, file filter, title. */
 function applySource() {
   const integration = selectedIntegration();
-  $('source-hint').textContent = integration ? integration.description : '';
+  $('source-hint').textContent = integration
+    ? integration.description
+    : state.features.files
+      ? 'Files are read on this server, which keeps their text and not the file. Scans must be in ' +
+        'English and can take a minute or more.'
+      : '';
   $('file-label').textContent = integration
     ? `Upload the export file (${integration.fileExtensions.join(', ')})`
-    : '…or upload a UTF-8 text file';
+    : state.features.files
+      ? '…or upload a file: PDF, Word, PowerPoint, Excel, scan or photo, text'
+      : '…or upload a UTF-8 text file';
   $('file').setAttribute(
     'accept',
-    integration ? integration.fileExtensions.join(',') : '.txt,.md,.csv,.json,text/*',
+    integration
+      ? integration.fileExtensions.join(',')
+      : `.txt,.md,.csv,.tsv,.vtt,.srt,.json,text/*${state.features.files ? ',.pdf,.docx,.pptx,.xlsx,.png,.jpg,.jpeg,.webp' : ''}`,
   );
   $('content-label').textContent = integration
     ? '…or paste the contents of the export'
@@ -1064,84 +1259,592 @@ function applySource() {
   }
 }
 
-function renderAnswer(result) {
-  const container = $('answer');
-  container.replaceChildren();
-  const heading = document.createElement('h2');
-  // An answer from a model names it, since it only had that model's documents to go on.
-  const source = result.model ? result.model.name : 'your documents';
-  heading.textContent = result.grounded
-    ? `Answer from ${source}`
-    : result.model
-      ? `No grounded answer from ${source}`
-      : 'No grounded answer';
-  const paragraph = document.createElement('p');
-  paragraph.textContent = result.answer;
-  container.append(heading, paragraph);
+/** Where in a document a passage is: its page when the document has pages, and its section. */
+function placeOf({ page, position }) {
+  return `${page === undefined ? '' : `page ${page}, `}section ${position + 1}`;
+}
+
+/**
+ * A link that opens a document with a passage of it marked: the sentences
+ * quoted, or the whole passage when Ergo wrote an answer from it.
+ */
+function passageLink(passage, note) {
+  const link = document.createElement('a');
+  link.href = `#/documents/${passage.documentId}`;
+  link.textContent = passage.documentTitle;
+  link.addEventListener('click', () => {
+    state.highlight = {
+      documentId: passage.documentId,
+      excerpt: passage.excerpt,
+      position: passage.position,
+      sourceEnd: passage.sourceEnd,
+      written: passage.number !== undefined,
+      note,
+    };
+  });
+  return link;
+}
+
+function citationList(citations) {
+  const list = document.createElement('ul');
+  list.className = 'citations';
+  for (const citation of citations) {
+    const item = document.createElement('li');
+    // An answer written by Ergo cites passages by number, as in [2].
+    if (citation.number !== undefined) {
+      item.append(`[${citation.number}] `);
+    }
+    item.append(
+      passageLink(citation),
+      ` (${citation.category}, ${placeOf(citation)}) — relevance ${citation.score}`,
+    );
+    list.append(item);
+  }
+  return list;
+}
+
+function element(tag, text, className = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = className;
+  return node;
+}
+
+/** An answer with what was applied to write it and, last, what it cites. */
+function answerParts(result) {
+  const parts = [element('p', result.answer)];
+  if (result.followUpTo) {
+    parts.push(element('p', `Read as a follow-up to: ${result.followUpTo}`, 'skill'));
+  }
   if (result.skill) {
-    const skill = document.createElement('p');
-    skill.className = 'skill';
-    skill.textContent = `Skill applied: ${result.skill.name}`;
-    container.append(skill);
+    parts.push(element('p', `Skill applied: ${result.skill.name}`, 'skill'));
   }
   if (result.ergo) {
-    const note = document.createElement('p');
-    note.className = 'ergo';
-    note.textContent = result.ergo.fallback
+    const note = result.ergo.fallback
       ? 'Amazon Ergo gave no usable answer, so this one is quoted from your documents directly.'
       : result.grounded
         ? 'Written by Amazon Ergo from the passages cited below.'
         : 'Amazon Ergo read the passages that best match your question and found no answer in them.';
-    container.append(note);
+    parts.push(element('p', note, 'ergo'));
   }
   if (result.citations.length > 0) {
-    const list = document.createElement('ul');
-    list.className = 'citations';
-    for (const citation of result.citations) {
-      const item = document.createElement('li');
-      // An answer written by Ergo cites passages by number, as in [2].
-      if (citation.number !== undefined) {
-        item.append(`[${citation.number}] `);
-      }
-      const link = document.createElement('a');
-      link.href = `#/documents/${citation.documentId}`;
-      link.textContent = citation.documentTitle;
-      // The reader then marks the sentences this citation quoted, or the whole
-      // passage when Ergo wrote the answer from it.
-      link.addEventListener('click', () => {
-        state.highlight = {
-          documentId: citation.documentId,
-          excerpt: citation.excerpt,
-          position: citation.position,
-          sourceEnd: citation.sourceEnd,
-          written: citation.number !== undefined,
-        };
-      });
-      item.append(
-        link,
-        ` (${citation.category}, section ${citation.position + 1}) — relevance ${citation.score}`,
-      );
-      list.append(item);
-    }
-    container.append(list);
+    parts.push(citationList(result.citations));
   }
+  return parts;
+}
+
+function renderAnswer(result) {
+  const container = $('answer');
+  // An answer from a model names it, since it only had that model's documents to go on.
+  const source = result.model ? result.model.name : 'your documents';
+  const heading = result.grounded
+    ? `Answer from ${source}`
+    : result.model
+      ? `No grounded answer from ${source}`
+      : 'No grounded answer';
+  container.replaceChildren(element('h2', heading), ...answerParts(result));
   container.hidden = false;
+  $('answer-actions').hidden = false;
+  $('save-note-button').hidden = !result.grounded;
+  renderEarlier();
   // Moves the reader straight to the result instead of leaving it below the fold.
   container.focus({ preventScroll: true });
   container.scrollIntoView({ block: 'nearest' });
 }
 
-async function handleAuth(action) {
-  const email = $('email').value;
-  const password = $('password').value;
-  const session = await api(`/api/auth/${action}`, { method: 'POST', body: { email, password } });
+/** Lists the questions asked before the one on screen, latest first, each folded over its answer. */
+function renderEarlier() {
+  const earlier = state.conversation.slice(0, -1).reverse();
+  $('earlier').hidden = earlier.length === 0;
+  $('earlier-list').replaceChildren(
+    ...earlier.map(({ request, result }) => {
+      const details = document.createElement('details');
+      details.className = 'more';
+      details.append(element('summary', request.question), ...answerParts(result));
+      return details;
+    }),
+  );
+}
+
+/** Forgets the conversation, so the next question is read on its own. */
+function startOver() {
+  state.conversation = [];
+  $('answer').replaceChildren();
+  $('answer').hidden = true;
+  $('answer-actions').hidden = true;
+  renderEarlier();
+}
+
+/** Says what a question is answered from, including selections no longer stored. */
+function renderScopeSummary() {
+  const { categories, documentIds } = state.scope;
+  const stored = new Map(state.documents.map((doc) => [doc.id, doc.title]));
+  const names = [...[...categories].map(categoryLabel), ...[...documentIds].map((id) => stored.get(id) ?? 'Deleted document')];
+  const more = names.length > 2 ? ` and ${names.length - 2} more` : '';
+  $('ask-scope-summary').textContent =
+    names.length === 0 ? 'Choose what to answer from' : `Answering only from ${names.slice(0, 2).join(', ')}${more}`;
+}
+
+/** A checkbox that adds something to, or takes it out of, what questions are answered from. */
+function scopeChoice(name, value, chosen) {
+  const choice = document.createElement('label');
+  choice.className = 'choice';
+  const box = document.createElement('input');
+  box.type = 'checkbox';
+  box.checked = chosen.has(value);
+  box.addEventListener('change', () => {
+    if (box.checked) {
+      chosen.add(value);
+    } else {
+      chosen.delete(value);
+    }
+    renderScopeSummary();
+  });
+  choice.append(box, element('span', name));
+  return choice;
+}
+
+/** Fills the choices while they are open; a large vault has too many to keep on the page. */
+function renderScope() {
+  renderScopeSummary();
+  const { categories, documentIds } = state.scope;
+  const details = $('ask-scope');
+  details.hidden = state.documents.length === 0 && categories.size === 0 && documentIds.size === 0;
+  const open = details.open && !details.hidden;
+  const stored = [...$('category').options].filter(({ value }) =>
+    state.documents.some((doc) => doc.category === value));
+  $('ask-scope-categories').replaceChildren(
+    ...(open ? stored.map((option) => scopeChoice(option.textContent, option.value, categories)) : []),
+  );
+  $('ask-scope-documents').replaceChildren(
+    ...(open ? [
+      ...state.documents.map((doc) => scopeChoice(doc.title, doc.id, documentIds)),
+      ...[...documentIds].filter((id) => !state.documents.some((doc) => doc.id === id))
+        .map((id) => scopeChoice('Deleted document', id, documentIds)),
+    ] : []),
+  );
+}
+
+/** A question as it is sent: what it follows and what it may be answered from. */
+function askRequest(question) {
+  const { categories, documentIds } = state.scope;
+  const modelId = $('ask-model').value;
+  const history = state.conversation.slice(-5).map(({ request }) => request.question);
+  return {
+    question,
+    ...(modelId === '' ? {} : { modelId: Number(modelId) }),
+    ...(history.length > 0 ? { history } : {}),
+    ...(categories.size > 0 ? { categories: [...categories] } : {}),
+    ...(documentIds.size > 0 ? { documentIds: [...documentIds] } : {}),
+  };
+}
+
+function emptyItem(text) {
+  return element('li', text, 'empty');
+}
+
+async function refreshNotes() {
+  const token = state.csrfToken;
+  const { notes } = await api('/api/notes');
+  if (state.csrfToken !== token) {
+    return;
+  }
+  $('note-list').replaceChildren(
+    ...(notes.length > 0 ? notes.map(noteItem) : [emptyItem('Nothing saved yet. Save an answer, or write a briefing below.')]),
+  );
+}
+
+function noteItem(note) {
+  const item = document.createElement('li');
+  item.className = 'note';
+  const label = document.createElement('div');
+  label.className = 'document-label';
+  label.append(
+    element('h2', note.title, 'document-title'),
+    element('span', `saved ${formatDate(note.createdAt)}`, 'document-meta'),
+    ...note.entries.map((entry) => {
+      const part = document.createElement('div');
+      part.className = 'note-entry';
+      part.append(element('h3', entry.question), ...answerParts(entry));
+      return part;
+    }),
+  );
+  const remove = element('button', 'Delete', 'danger small');
+  remove.type = 'button';
+  remove.setAttribute('aria-label', `Delete note ${note.title}`);
+  remove.addEventListener('click', () =>
+    guard(async (origin) => {
+      if (!window.confirm(`Delete the note “${note.title}”? The documents it quotes are kept.`)) {
+        return;
+      }
+      await busy(remove, 'Deleting…', () => api(`/api/notes/${note.id}`, { method: 'DELETE' }));
+      setStatus('Note deleted.', false, origin);
+      await refreshNotes();
+    }),
+  );
+  item.append(label, remove);
+  return item;
+}
+
+/** A passage with the document and place it is from, linked to it there. */
+function passageItem(passage, text, badge, note) {
+  const item = document.createElement('li');
+  const label = document.createElement('div');
+  label.className = 'document-label';
+  const link = passageLink(passage, note);
+  link.className = 'document-title';
+  const body = document.createElement('p');
+  body.append(...text);
+  label.append(
+    element('span', badge, 'badge'),
+    link,
+    body,
+    element('span', placeOf(passage), 'document-meta'),
+  );
+  item.append(label);
+  return item;
+}
+
+function clearSearch() {
+  state.searchSequence += 1;
+  $('search-form').reset();
+  $('search-summary').textContent = '';
+  $('search-results').replaceChildren();
+}
+
+async function searchInside() {
+  state.searchSequence += 1;
+  const sequence = state.searchSequence;
+  const category = $('search-category').value;
+  const { results, total } = await api('/api/search', {
+    method: 'POST',
+    body: { query: $('search-query').value, ...(category === '' ? {} : { categories: [category] }) },
+  });
+  if (sequence !== state.searchSequence) {
+    return;
+  }
+  $('search-summary').textContent =
+    total === 0
+      ? 'No passage has all of those words.'
+      : total > results.length
+        ? `Showing the first ${results.length} of ${plural(total, 'passage')}. Add a word to narrow them down.`
+        : `Found ${plural(total, 'passage')}.`;
+  $('search-results').replaceChildren(
+    ...results.map((result) => {
+      const text = [];
+      let cursor = 0;
+      for (const [start, end] of result.matches) {
+        text.push(result.excerpt.slice(cursor, start), element('mark', result.excerpt.slice(start, end)));
+        cursor = end;
+      }
+      text.push(result.excerpt.slice(cursor));
+      // The gaps between the sentences found are not part of the document.
+      const passage = { ...result, excerpt: result.excerpt.replaceAll(' [...] ', ' ') };
+      return passageItem(passage, text, result.category, 'The passage your search found is highlighted.');
+    }),
+  );
+}
+
+/** How far off a date such as `2027-03-31` is, counted in the visitor's own calendar days. */
+function daysUntil(date) {
+  const exact = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!exact) {
+    return null;
+  }
+  const [, yearText, monthText, dayText] = exact;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  if (year < 1000 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const target = new Date(Date.UTC(year, month - 1, day));
+  if (target.getUTCFullYear() !== year || target.getUTCMonth() !== month - 1 || target.getUTCDate() !== day) {
+    return null;
+  }
+  const now = new Date();
+  return Math.round((Date.UTC(year, month - 1, day) - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86_400_000);
+}
+
+/** Gives month-only dates month precision and identifies past, current or future months. */
+function monthStatus(date, now = new Date()) {
+  const match = /^(\d{4})-(\d{2})$/.exec(date);
+  if (!match) {
+    return null;
+  }
+  const [, yearText, monthText] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  if (year < 1000 || month < 1 || month > 12) {
+    return null;
+  }
+  const value = year * 100 + month;
+  const current = now.getFullYear() * 100 + now.getMonth() + 1;
+  return value < current ? 'past' : value > current ? 'future' : 'current';
+}
+
+function whenText(date) {
+  if (/^\d{4}-\d{2}$/.test(date)) {
+    const [year, month] = date.split('-').map(Number);
+    const status = monthStatus(date);
+    if (status === null) {
+      return date;
+    }
+    const shown = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'long' })
+      .format(new Date(year, month - 1, 1));
+    if (status === 'past') {
+      return `${shown}, in the past`;
+    }
+    if (status === 'current') {
+      return `${shown}, this month`;
+    }
+    return `${shown}, upcoming`;
+  }
+  const days = daysUntil(date);
+  if (days === null) {
+    return date;
+  }
+  const [year, month, day] = date.split('-').map(Number);
+  const shown = formatDate(new Date(year, month - 1, day));
+  if (days === 0) {
+    return `${shown}, today`;
+  }
+  return days > 0 ? `${shown}, in ${plural(days, 'day')}` : `${shown}, ${plural(-days, 'day')} ago`;
+}
+
+/** Lists the dates still to come, soonest first, then those that have passed, latest first. */
+async function refreshDates() {
+  const token = state.csrfToken;
+  const { reminders } = await api('/api/reminders');
+  if (state.csrfToken !== token) {
+    return;
+  }
+  const now = new Date();
+  const statusOf = (date) => monthStatus(date, now) ?? (
+    daysUntil(date) !== null && daysUntil(date) < 0 ? 'past' : 'future'
+  );
+  const upcoming = reminders.filter(({ date }) => statusOf(date) !== 'past');
+  const passed = reminders.filter(({ date }) => statusOf(date) === 'past').reverse();
+  $('date-list').replaceChildren(
+    ...(reminders.length > 0
+      ? [...upcoming, ...passed].map((reminder) => {
+          const item = passageItem(reminder, [reminder.excerpt], whenText(reminder.date), 'The sentence with this date is highlighted.');
+          item.querySelector('.badge').classList.toggle('pending', statusOf(reminder.date) === 'past');
+          return item;
+        })
+      : [emptyItem('Your documents state no expiry, renewal or due dates.')]),
+  );
+}
+
+/** Says when a document just stored repeats one already in the vault. */
+function duplicateNote(duplicates = []) {
+  if (duplicates.length === 0) {
+    return '';
+  }
+  const [{ title, identical }] = duplicates;
+  const others = duplicates.length > 1 ? ` and ${plural(duplicates.length - 1, 'other document')}` : '';
+  return identical
+    ? ` It has the same text as “${title}”${others}, so you may want to delete one.`
+    : ` It repeats most of “${title}”${others}. If it is a newer version, you may want to delete the older one.`;
+}
+
+/** Empties the security and backup forms, and everything secret they showed. */
+function clearSecurityForms() {
+  for (const id of ['security-form', 'totp-form', 'backup-form', 'restore-form']) {
+    $(id).reset();
+  }
+  $('totp-form').hidden = true;
+  $('totp-qr').removeAttribute('src');
+  $('totp-secret').textContent = '';
+  $('recovery-panel').hidden = true;
+  $('recovery-codes').replaceChildren();
+}
+
+async function refreshSecurity() {
+  const token = state.csrfToken;
+  const { totp, passkeys, recoveryCodesLeft } = await api('/api/account/security');
+  if (state.csrfToken !== token) {
+    return;
+  }
+  const on = totp || passkeys.length > 0;
+  $('security-summary').textContent = on
+    ? `On: your password alone does not sign you in. ${totp ? 'An authenticator app is set up. ' : ''}${plural(recoveryCodesLeft, 'recovery code')} left.`
+    : 'Off: your password alone signs you in. Add an authenticator app or a passkey, so that a stolen password is not enough.';
+  $('totp-setup-button').hidden = totp;
+  $('totp-remove-button').hidden = !totp;
+  $('recovery-codes-button').hidden = !on;
+  $('passkey-list').replaceChildren(
+    ...passkeys.map((passkey) => {
+      const item = document.createElement('li');
+      const label = document.createElement('span');
+      label.className = 'document-label';
+      label.append(
+        element('span', passkey.name, 'document-title'),
+        element('span', `passkey added ${formatDate(passkey.createdAt)}`, 'document-meta'),
+      );
+      const remove = element('button', 'Remove', 'danger small');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `Remove passkey ${passkey.name}`);
+      remove.addEventListener('click', () => {
+        if (!$('security-form').reportValidity()) {
+          return;
+        }
+        const sessionToken = state.csrfToken;
+        guard(
+          (origin) =>
+            busy(remove, 'Working…', () =>
+              changeSecurity(`passkey-remove:${passkey.id}`, $('security-password').value, origin, sessionToken),
+            ),
+          sessionToken,
+        );
+      });
+      item.append(label, remove);
+      return item;
+    }),
+  );
+}
+
+function showRecoveryCodes(codes) {
+  $('recovery-codes').replaceChildren(...codes.map((code) => element('li', code)));
+  $('recovery-panel').hidden = false;
+  $('recovery-panel').scrollIntoView({ block: 'nearest' });
+}
+
+/** Reports a second step just added, with the recovery codes that come with the first one. */
+function secondStepAdded(what, { signedOutSessions, recoveryCodes }, origin, sessionToken) {
+  if (state.csrfToken !== sessionToken) {
+    return;
+  }
+  if (recoveryCodes && currentRoute() === origin) {
+    showRecoveryCodes(recoveryCodes);
+  }
+  const others = signedOutSessions > 0 ? ` ${plural(signedOutSessions, 'other session')} signed out.` : '';
+  setStatus(`${what}.${others}`, false, origin);
+}
+
+/** What each button of the security form does once the password is given. */
+async function changeSecurity(action, password, origin, sessionToken) {
+  if (state.csrfToken !== sessionToken) {
+    return;
+  }
+  const [name, id] = action.split(':');
+  const body = { password };
+  if (name === 'totp') {
+    const { secret, qr } = await api('/api/account/totp/setup', { method: 'POST', body });
+    if (state.csrfToken !== sessionToken || currentRoute() !== origin) {
+      return;
+    }
+    $('totp-qr').src = qr;
+    $('totp-secret').textContent = secret.match(/.{1,4}/g).join(' ');
+    $('totp-form').hidden = false;
+    $('totp-code').focus();
+    return;
+  }
+  if (name === 'codes') {
+    const { recoveryCodes } = await api('/api/account/recovery-codes', { method: 'POST', body });
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
+    if (currentRoute() === origin) {
+      showRecoveryCodes(recoveryCodes);
+    }
+    setStatus('New recovery codes made. The old ones no longer work.', false, origin);
+  } else if (name === 'passkey') {
+    const passkeyName = $('passkey-name').value.trim() || 'My passkey';
+    const options = await api('/api/account/passkeys/options', { method: 'POST', body });
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
+    const response = await createPasskey(options);
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
+    const added = await api('/api/account/passkeys', { method: 'POST', body: { name: passkeyName, response } });
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
+    secondStepAdded('Passkey added', added, origin, sessionToken);
+  } else if (name === 'totp-remove') {
+    await api('/api/account/totp', { method: 'DELETE', body });
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
+    setStatus('Authenticator app removed.', false, origin);
+  } else {
+    await api(`/api/account/passkeys/${id}`, { method: 'DELETE', body });
+    if (state.csrfToken !== sessionToken) {
+      return;
+    }
+    setStatus('Passkey removed.', false, origin);
+  }
+  if (state.csrfToken !== sessionToken) {
+    return;
+  }
+  $('security-password').value = '';
+  await refreshSecurity();
+  if (state.csrfToken !== sessionToken) {
+    return;
+  }
+  await refreshSessions();
+}
+
+/** Asks what this server offers, and shows only that. */
+async function refreshFeatures() {
+  state.features = await api('/api/features').catch(() => state.features);
+  const { secondFactor, passkeys, backup } = state.features;
+  const usable = passkeys && passkeysSupported();
+  $('security-section').hidden = !secondFactor;
+  $('backup-section').hidden = !backup;
+  $('passkey-login-button').hidden = !usable;
+  $('passkey-add-button').hidden = !usable;
+  $('passkey-name-field').hidden = !usable;
+  $('passkey-unavailable').hidden = usable;
+}
+
+function hideSecondStep() {
+  $('second-step').hidden = true;
+  $('login-code').value = '';
+}
+
+/** Asks for the second step of an account that has one, after its password was right. */
+function showSecondStep({ totp, passkey }) {
+  const passkeyHint = passkey && !$('passkey-login-button').hidden ? ' You can use a passkey instead.' : '';
+  $('second-step-hint').textContent = totp
+    ? `Enter the code from your authenticator app, or a recovery code.${passkeyHint}`
+    : passkeyHint
+      ? 'Use your passkey to sign in, or enter a recovery code.'
+      : 'This account uses a passkey, which does not work here. Enter a recovery code.';
+  $('second-step').hidden = false;
+  $('login-code').value = '';
+  $('login-code').focus();
+}
+
+/** Opens the vault of a session just started. */
+async function enter(session, message) {
   showSignedIn(session, DEFAULT_ROUTE);
   $('password').value = '';
   hidePassword();
-  setStatus(action === 'register' ? 'Vault created.' : 'Signed in.');
+  hideSecondStep();
+  setStatus(message);
   await refreshIntegrations();
   await refreshDocuments();
   await refreshModels();
+}
+
+async function handleAuth(action) {
+  const email = $('email').value;
+  const password = $('password').value;
+  const code = $('login-code').value.trim();
+  const session = await api(`/api/auth/${action}`, {
+    method: 'POST',
+    body: { email, password, ...(action === 'login' && code !== '' ? { code } : {}) },
+  }).catch((error) => {
+    if (error.details?.secondFactor) {
+      showSecondStep(error.details.secondFactor);
+    }
+    throw error;
+  });
+  await enter(session, action === 'register' ? 'Vault created.' : 'Signed in.');
 }
 
 function wire() {
@@ -1161,12 +1864,25 @@ function wire() {
 
   $('auth-form').addEventListener('submit', (event) => {
     event.preventDefault();
-    guard(() => busy($('login-button'), 'Signing in…', () => handleAuth('login')));
+    guard(() => runAuth($('login-button'), 'Signing in…', () => handleAuth('login')));
   });
 
   $('register-button').addEventListener('click', () =>
-    guard(() => busy($('register-button'), 'Creating…', () => handleAuth('register'))),
+    guard(() => runAuth($('register-button'), 'Creating…', () => handleAuth('register'))),
   );
+
+  $('passkey-login-button').addEventListener('click', () =>
+    guard(() =>
+      runAuth($('passkey-login-button'), 'Waiting for your device…', async () => {
+        const options = await api('/api/auth/passkey/options', { method: 'POST' });
+        const response = await usePasskey(options);
+        await enter(await api('/api/auth/passkey', { method: 'POST', body: { response } }), 'Signed in.');
+      }),
+    ),
+  );
+
+  // Another account may have another second step, or none.
+  $('email').addEventListener('input', hideSecondStep);
 
   // Typos are the usual reason a long password is rejected, so it can be read back.
   $('password-toggle').addEventListener('click', () => {
@@ -1189,6 +1905,7 @@ function wire() {
   $('upload-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const submit = $('save-button');
+    const sessionToken = state.csrfToken;
     guard(() =>
       busy(submit, 'Saving…', async () => {
         const integration = selectedIntegration();
@@ -1201,17 +1918,25 @@ function wire() {
           form.append('file', file);
         }
         const path = integration ? `/api/integrations/${integration.id}/import` : '/api/documents';
-        await api(path, { method: 'POST', form });
+        const { duplicates } = await api(path, { method: 'POST', form });
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
         $('upload-form').reset();
         applySource();
         // A filter left on from earlier could hide the document just stored.
         clearDocumentFilters();
         await refreshDocuments();
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
         navigate('documents');
         setStatus(
-          integration ? `Imported from ${integration.label} and encrypted.` : 'Document stored and encrypted.',
+          (integration ? `Imported from ${integration.label} and encrypted.` : 'Document stored and encrypted.') +
+            duplicateNote(duplicates),
         );
       }),
+      sessionToken,
     );
   });
 
@@ -1221,6 +1946,8 @@ function wire() {
   // under, and a model learns from any of those same categories.
   for (const option of $('category').options) {
     $('document-filter').append(new Option(option.textContent, option.value));
+    $('search-category').append(new Option(option.textContent, option.value));
+    $('note-category').append(new Option(option.textContent, option.value));
     $('model-categories').append(categoryChoice(option));
   }
   $('document-search').addEventListener('input', renderDocuments);
@@ -1311,14 +2038,179 @@ function wire() {
     guard(() =>
       busy(submit, 'Asking…', async () => {
         setStatus('');
-        const question = $('question').value;
-        const modelId = $('ask-model').value;
-        const result = await api('/api/ask', {
-          method: 'POST',
-          body: modelId === '' ? { question } : { question, modelId: Number(modelId) },
-        });
+        const request = askRequest($('question').value);
+        const { conversation } = state;
+        const result = await api('/api/ask', { method: 'POST', body: request });
+        // The visitor may have started over or signed out meanwhile.
+        if (state.conversation !== conversation) {
+          return;
+        }
+        conversation.push({ request, result });
         renderAnswer(result);
       }),
+    );
+  });
+
+  $('ask-scope').addEventListener('toggle', renderScope);
+  $('ask-scope-clear').addEventListener('click', () => {
+    state.scope.categories.clear();
+    state.scope.documentIds.clear();
+    renderScope();
+  });
+
+  $('new-conversation-button').addEventListener('click', () => {
+    startOver();
+    setStatus('');
+    $('question').value = '';
+    $('question').focus();
+  });
+
+  $('save-note-button').addEventListener('click', () =>
+    guard((origin) =>
+      busy($('save-note-button'), 'Saving…', async () => {
+        const { request, result } = state.conversation[state.conversation.length - 1];
+        const { question, ...rest } = request;
+        await api('/api/notes', {
+          method: 'POST',
+          body: { ...rest, title: question.trim().slice(0, 200), questions: [question] },
+        });
+        setStatus(
+          result.ergo && !result.ergo.fallback
+            ? 'Saved to your notes, quoted from your documents rather than in Ergo’s words.'
+            : 'Saved to your notes.',
+          false,
+          origin,
+        );
+      }),
+    ),
+  );
+
+  $('note-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const sessionToken = state.csrfToken;
+    guard((origin) =>
+      busySession($('create-note-button'), 'Writing…', async () => {
+        const category = $('note-category').value;
+        const questions = $('note-questions').value.split('\n').map((line) => line.trim()).filter(Boolean);
+        await api('/api/notes', {
+          method: 'POST',
+          body: { title: $('note-title').value, questions, ...(category === '' ? {} : { categories: [category] }) },
+        });
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
+        $('note-form').reset();
+        await refreshNotes();
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
+        setStatus('Briefing saved.', false, origin);
+      }, sessionToken),
+      sessionToken,
+    );
+  });
+
+  $('search-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    setStatus('');
+    guard(() => busy($('search-button'), 'Searching…', searchInside));
+  });
+
+  $('security-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const button = event.submitter ?? $('totp-setup-button');
+    const sessionToken = state.csrfToken;
+    guard(
+      (origin) =>
+        busy(button, 'Working…', () =>
+          changeSecurity(button.value, $('security-password').value, origin, sessionToken),
+        ),
+      sessionToken,
+    );
+  });
+
+  $('totp-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const sessionToken = state.csrfToken;
+    guard(
+      (origin) =>
+        busy($('totp-enable-button'), 'Turning on…', async () => {
+          const added = await api('/api/account/totp/enable', { method: 'POST', body: { code: $('totp-code').value } });
+          if (state.csrfToken !== sessionToken) {
+            return;
+          }
+          clearSecurityForms();
+          secondStepAdded('Two-step sign-in is on', added, origin, sessionToken);
+          await refreshSecurity();
+          if (state.csrfToken !== sessionToken) {
+            return;
+          }
+          await refreshSessions();
+        }),
+      sessionToken,
+    );
+  });
+
+  $('recovery-download-button').addEventListener('click', () => {
+    const codes = [...$('recovery-codes').children].map((item) => item.textContent);
+    download(new Blob([`${codes.join('\n')}\n`], { type: 'text/plain' }), 'baby-model-recovery-codes.txt');
+  });
+
+  $('backup-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const sessionToken = state.csrfToken;
+    guard((origin) =>
+      busyBackup($('backup-button'), 'Encrypting…', async () => {
+        const passphrase = $('backup-passphrase').value;
+        // A typo would leave a backup that nobody can open.
+        if (passphrase !== $('backup-passphrase-again').value) {
+          throw new Error('The two passphrases do not match.');
+        }
+        const response = await api('/api/account/backup', { method: 'POST', body: { passphrase }, file: true });
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
+        const blob = await response.blob();
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
+        const name = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') ?? '')?.[1];
+        download(blob, name ?? 'baby-model.bmbackup');
+        $('backup-form').reset();
+        setStatus('Backup downloaded. Keep its passphrase: it cannot be opened without it.', false, origin);
+      }),
+      sessionToken,
+    );
+  });
+
+  $('restore-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const sessionToken = state.csrfToken;
+    guard((origin) =>
+      busySession($('restore-button'), 'Restoring…', async () => {
+        const form = new FormData();
+        form.append('passphrase', $('restore-passphrase').value);
+        form.append('file', $('restore-file').files[0]);
+        const { restored } = await api('/api/account/restore', { method: 'POST', form });
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
+        $('restore-form').reset();
+        await refreshDocuments();
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
+        await refreshModels();
+        if (state.csrfToken !== sessionToken) {
+          return;
+        }
+        setStatus(
+          `Restored ${plural(restored.documents, 'document')}, ${plural(restored.models, 'model')} and ${plural(restored.notes, 'note')}.`,
+          false,
+          origin,
+        );
+      }, sessionToken),
+      sessionToken,
     );
   });
 
@@ -1327,11 +2219,7 @@ function wire() {
       busy($('export-button'), 'Preparing…', async () => {
         const data = await api('/api/account/export');
         const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-        const link = document.createElement('a');
-        link.href = URL.createObjectURL(blob);
-        link.download = 'baby-model-export.json';
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(link.href), 0);
+        download(blob, 'baby-model-export.json');
         setStatus('Export downloaded.', false, origin);
       }),
     ),
@@ -1350,6 +2238,8 @@ function wire() {
           body: { currentPassword: $('current-password').value, newPassword },
         });
         // The server replaces this session along with the password.
+        resetBackupControl();
+        resetBusyControls();
         state.csrfToken = csrfToken;
         clearPasswordChange();
         setStatus(
@@ -1449,8 +2339,8 @@ async function refreshErgo() {
   const where = ergo.enabled ? `${ergo.host}${ergo.location ? ` (${ergo.location})` : ''}` : '';
   const processing = ergo.enabled ? crossRegionNote(ergo.crossRegion) : '';
   $('privacy-note').textContent = ergo.enabled
-    ? `${encrypted}. To write answers, this server sends your question and the passages of your ` +
-      `documents that best match it, with their titles and categories, to Amazon Ergo at ${where}. ` +
+    ? `${encrypted}. To write answers, this server sends your question, any earlier questions it ` +
+      `follows up on and the passages of your documents that best match it, with their titles and categories, to Amazon Ergo at ${where}. ` +
       `${processing}Nothing else from your vault leaves this server.`
     : `${encrypted} and are never shared with any third party or external model provider.`;
   const requests = ergo.enabled
@@ -1460,7 +2350,7 @@ async function refreshErgo() {
     `Private by design: no analytics, ${requests}, encrypted storage, full export and erasure controls.`;
   $('ask-ergo').textContent = ergo.enabled
     ? `Answers are written by Amazon Ergo (${ergo.model}) at ${where} from the passages that ` +
-      `best match your question, which are sent there with it.${processing ? ` ${processing.trim()}` : ''}`
+      `best match your question, which are sent there with it and any earlier questions it follows up on.${processing ? ` ${processing.trim()}` : ''}`
     : '';
   $('ask-ergo').hidden = !ergo.enabled;
   $('ergo-error').hidden = true;
@@ -1474,6 +2364,7 @@ async function boot() {
   wire();
   // The Ask button remains disabled until this disclosure is known.
   refreshErgo();
+  await refreshFeatures();
   try {
     const session = await api('/api/auth/me');
     showSignedIn(session);
