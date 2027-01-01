@@ -126,7 +126,9 @@ describe('api', () => {
         .send({ email: 'user@example.com', password: PASSWORD })
         .expect(500);
       expect(response.body).toEqual({ error: 'Something went wrong' });
-      expect(String(stderr.mock.calls[0][0])).toContain('Unexpected error');
+      const log = JSON.parse(String(stderr.mock.calls[0][0]));
+      expect(log).toMatchObject({ level: 'error', event: 'request.unexpected_error' });
+      expect(log.message).toBe('Unexpected error');
     } finally {
       stderr.mockRestore();
     }
@@ -956,9 +958,11 @@ describe('api', () => {
           ergo: { model: 'global.amazon.ergo-1.0', fallback: true },
         });
         expect(quoted.body.citations[0].number).toBeUndefined();
-        expect(stderr).toHaveBeenCalledWith(
-          'Amazon Ergo gave no usable answer (HTTP 503); quoting the documents instead.\n',
-        );
+        expect(JSON.parse(String(stderr.mock.calls[0][0]))).toMatchObject({
+          level: 'warn',
+          event: 'ergo.fallback',
+          reason: 'HTTP 503',
+        });
       } finally {
         stderr.mockRestore();
       }

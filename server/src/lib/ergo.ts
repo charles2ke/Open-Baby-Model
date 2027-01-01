@@ -224,7 +224,9 @@ function readReply(reply: unknown, passages: Passage[], model: string, refusal: 
     if (!numbers) {
       return { status: 'failed', reason: 'cited a passage it was not given' };
     }
-    numbers.forEach((number) => cited.add(number));
+    for (const number of numbers) {
+      cited.add(number);
+    }
   }
   if (cited.size === 0) {
     return { status: 'failed', reason: text === '' ? 'empty reply' : 'cited no passage' };

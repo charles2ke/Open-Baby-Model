@@ -42,16 +42,18 @@ documents that best match it, and must cite them.
 - [Troubleshooting](#troubleshooting)
 - [Demo website](#demo-website)
 - [Contributing](#contributing)
+- [Production readiness](PRODUCTION-READINESS.md)
 - [License](#license)
 
 ## Quick start
 
-Requirements: Node.js 20 or newer (CI runs on Node 22) and npm.
+Requirements: Node.js 22.13 or newer in the 22.x series, 24.x, or 26 or newer
+(CI runs on Node 22), and npm.
 
 ```bash
 git clone https://github.com/charles2ke/baby-model.git
 cd baby-model
-npm install
+npm ci
 npm run dev           # http://localhost:3000
 ```
 
@@ -651,8 +653,9 @@ docker run -d --name baby-model -p 127.0.0.1:3000:3000 \
   the database can be read and `503 {"status":"unavailable"}` when it cannot.
   The image's `HEALTHCHECK` uses it.
 - **Shutdown** — on `SIGTERM` or `SIGINT` the server stops accepting
-  connections, lets requests in flight finish for up to 10 seconds, then
-  closes the database and exits.
+  connections and lets requests in flight finish. If they finish within 10
+  seconds, it closes the database and exits; otherwise it logs a timeout and
+  exits with code 1.
 - **Errors** — an unexpected error is written to standard error and answered
   with `500 {"error":"Something went wrong"}`, without its details.
 - **Backups** — for file-based backups, stop the server cleanly before copying
@@ -664,8 +667,11 @@ docker run -d --name baby-model -p 127.0.0.1:3000:3000 \
 ## Testing
 
 ```bash
+npm run lint
+npm run typecheck
 npm run test:coverage   # unit + API tests, 100% coverage thresholds
 npm run test:e2e        # Playwright end-to-end tests and screenshots
+npm run build           # production TypeScript build
 ```
 
 The end-to-end run also regenerates the screenshots in `docs/screenshots/`.
@@ -749,9 +755,11 @@ README.
 | `npm run docs:build` | Refresh the generated README sections |
 | `npm run demo:build` | Build the live demo website into `site/` |
 
-Before opening a pull request, run `npm run typecheck`, `npm run test:coverage`
-and `npm run test:e2e`; CI runs the same steps. The screenshot gallery and the
-coverage table above are generated — edit only the text outside the
+Before opening a pull request, run `npm run lint`, `npm run typecheck`,
+`npm run test:coverage` and `npm run test:e2e`; CI runs the same checks. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for development and release instructions.
+The screenshot gallery and the coverage table above are generated — edit only
+the text outside the
 `<!-- screenshots -->` and `<!-- coverage -->` markers. Security issues should
 follow [SECURITY.md](SECURITY.md) rather than a public issue.
 

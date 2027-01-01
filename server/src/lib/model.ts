@@ -235,7 +235,9 @@ export function answerQuestion(
       const seen = quoted.get(chunk.documentId) ?? new Set<string>();
       quoted.set(chunk.documentId, seen);
       const fresh = sentences.filter((sentence) => !seen.has(sentence));
-      fresh.forEach((sentence) => seen.add(sentence));
+      for (const sentence of fresh) {
+        seen.add(sentence);
+      }
       return fresh.length > 0;
     });
   // The answer quotes every sentence once. Each passage is redacted as a whole,
@@ -244,7 +246,9 @@ export function answerQuestion(
   const excerpts = top
     .map(({ sentences }) => {
       const fresh = sentences.filter((sentence) => !answered.has(sentence));
-      fresh.forEach((sentence) => answered.add(sentence));
+      for (const sentence of fresh) {
+        answered.add(sentence);
+      }
       return fresh;
     })
     .filter((fresh) => fresh.length > 0)

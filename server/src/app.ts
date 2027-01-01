@@ -1,6 +1,6 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,7 +11,13 @@ import { z } from 'zod';
 import { loadConfig, type AppConfig } from './lib/config.js';
 import { openDatabase, type Db } from './lib/db.js';
 import { CATEGORIES, Store, type UserRow, type Category } from './lib/store.js';
-import { IntegrationError, getIntegration, listIntegrations, runIntegration } from './lib/integrations.js';
+import {
+  type ImportedDocument,
+  type IntegrationError,
+  getIntegration,
+  listIntegrations,
+  runIntegration,
+} from './lib/integrations.js';
 import { askErgo, crossRegionOf, type Fetch } from './lib/ergo.js';
 import { answerQuestion, NO_ANSWER, NO_MODEL_ANSWER, type Answer, type IndexedChunk } from './lib/model.js';
 import { listSkills } from './lib/skills.js';
@@ -401,7 +407,7 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
         res.status(400).json({ error: 'An export file or its contents are required' });
         return;
       }
-      let imported;
+      let imported: ImportedDocument;
       try {
         imported = runIntegration(integration, parsed.data.content);
       } catch (error) {
@@ -462,7 +468,14 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
       return { answer: quote() };
     }
     if (result.status === 'failed') {
-      process.stderr.write(`Amazon Ergo gave no usable answer (${result.reason}); quoting the documents instead.\n`);
+      process.stderr.write(
+        `${JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: 'warn',
+          event: 'ergo.fallback',
+          reason: result.reason,
+        })}\n`,
+      );
       return { answer: { ...quote(), ergo: { model: config.ergo.model, fallback: true } }, audit: 'ergo=failed' };
     }
     return { answer: result.answer, audit: `ergo=${result.status}` };
@@ -659,7 +672,15 @@ export function createApp(deps: AppDeps = {}): express.Express & { locals: { sto
       res.status(400).json({ error: 'Request could not be processed' });
       return;
     }
-    process.stderr.write(`Unexpected error: ${inspect(error)}\n`);
+    process.stderr.write(
+      `${JSON.stringify({
+        level: 'error',
+        event: 'request.unexpected_error',
+        message: 'Unexpected error',
+        error: inspect(error),
+        timestamp: new Date().toISOString(),
+      })}\n`,
+    );
     res.status(500).json({ error: 'Something went wrong' });
   });
 
